@@ -102,6 +102,9 @@
 - **默认模型**：每个已接入工具各存一份默认模型和默认 effort。入口在“🧠 模型 › 默认模型”，先选工具，再在同一行的两个下拉里选模型和强度（1.3.0 起从按钮列表改为下拉）。
 - **会话模型**：在会话群里点“🧠 模型”，修改这个会话的模型，从下一轮开始生效。修改后状态卡同步更新。
 - 模型列表从本机配置读取，不在代码里写死。
+- **1.16.0 起动态查上游**（`bridge/fleet/catalog.py`）：Claude 查 `settings.json` 里 `ANTHROPIC_BASE_URL` 的 `/v1/models`，Codex 查 `config.toml` 当前 `model_provider` 的 `base_url/models`（只带 Bearer 头：cpa-gui 见到 `anthropic-version` 会返回另一套名字被改写过的列表）。查到的原始名单写进 `~/.carher-feishu-agent/models_cache.json`；上游查不到 ⇒ 用这份缓存 ⇒ 再退到本机配置（`modelPicker` / `model_catalog_json`）⇒ 内置兜底。
+  - 按提供商归类合并成一个总列表：Claude、OpenAI 各取前 6 个，Google / xAI / 智谱 / DeepSeek / Kimi / Qwen / Composer 各最多 2 个；新版本在前。图像模型、档位别名（`-high`、`-latest`）、来历不明的路由名（`auto`、`jev`、`gpt-reserve`、`cr-g-*`、`zai-*`）不进列表。每个工具只显示自己上游实际返回的模型。
+  - 内存缓存 60 秒；过期后卡片先用旧列表，后台再查（卡片回调 3 秒内要回话）。Codex 的推理强度仍从 `model_catalog_json` 同名条目读。
 - **现状**：已有（2026-11-17）。默认模型按工具分别设置，会话可单独换模型和 effort，下一轮生效（FC-04/05）；opencode 没有 effort。状态卡在没指定模型时写出工具自己配置的实际模型，例如“工具默认（claude-opus-5-5 / 极限）”（282be19）。
 
 ### 5.5 停下和继续

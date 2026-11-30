@@ -778,7 +778,9 @@ class Bridge:
         try:
             from .fleet.catalog import Catalog, ModelPrefs
 
-            self.model_prefs = ModelPrefs(os.path.join(home, "model_prefs.json"), Catalog())
+            # 1.16.0 模型列表动态查上游，查到的落 models_cache.json，上游查不到时用它
+            self.model_prefs = ModelPrefs(os.path.join(home, "model_prefs.json"),
+                                          Catalog(cache_path=os.path.join(home, "models_cache.json")))
         except Exception:  # noqa: BLE001
             logger.exception("模型设置没起来，会话照旧用工具自己的默认模型")
         # 每个会话自己的权限档位（1.3.0，fleet/sessperm.py）：飞书开的会话全部授权，群里切只改这个会话
