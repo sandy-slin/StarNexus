@@ -667,7 +667,34 @@ def case_trusted_script(dm: str) -> tuple:
     return True, f"{group_name(chat)} 无审批卡，回了 LR-TS-37"
 
 
+def case_toolbar_codex(dm: str) -> tuple:
+    """1.14.0：新建的 Codex 会话群自动装上输入框上方那排快捷按钮（飞书接口读回群的 toolkit_ids）。"""
+    name = "lr-tbx-" + time.strftime("%H%M%S")
+    chat, why = _new_session(dm, "codex", name, "回归测试，只回复 LR-TB")
+    if not chat:
+        return False, why
+    if not wait_bot(chat, "LR-TB", timeout=240):
+        return False, "群里没等到 LR-TB"
+    want = set()
+    try:
+        with open(os.path.join(HOME, "toolkit.json"), encoding="utf-8") as fh:
+            state = next(iter(json.load(fh).values()))
+        want = {str(v) for v in (state.get("ids") or {}).values()}
+    except Exception:  # noqa: BLE001
+        return False, "读不出本机工具栏按钮表"
+    end = time.time() + 60
+    got = set()
+    while time.time() < end:
+        d = lark("im", "chats", "get", "--params", json.dumps({"chat_id": chat}))
+        got = {str(x) for x in ((d.get("data") or {}).get("toolkit_ids") or [])}
+        if want and want <= got:
+            return True, f"装上了 {len(want)} 个按钮"
+        time.sleep(5)
+    return False, f"群上的按钮 {len(got)} 个，应有 {len(want)} 个"
+
+
 CASES = {
+    "toolbar_codex": case_toolbar_codex,
     "ns_claude": case_ns_claude,
     "ns_codex": case_ns_codex,
     "group_relay": case_group_relay,
