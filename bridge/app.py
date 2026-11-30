@@ -4410,9 +4410,11 @@ class Bridge:
 
         bound = result.bound
         group_scope = bound.scope
-        # 借鉴官方 20261123 第 37 轮：新建 / 复用的 Claude 群绑上快捷工具栏（toolkit 内部丢后台、
-        # 不阻塞、不抛；起不来不影响建群）。
-        if bound.tool == "claude":
+        # 借鉴官方 20261123 第 37 轮：新建 / 复用的会话群绑上快捷工具栏（toolkit 内部丢后台、
+        # 不阻塞、不抛；起不来不影响建群）。1.14.0 起 Codex、opencode 群也绑。
+        from .fleet.toolkit import TOOLBAR_TOOLS as _toolbar_tools
+
+        if bound.tool in _toolbar_tools:
             try:
                 from .fleet import toolkit
 
@@ -5976,8 +5978,10 @@ class Bridge:
         if not bound.on:
             logger.info("工具栏 丢弃 %s 原因=这个群解绑了", what)
             return None
-        if bound.tool != "claude":
-            logger.info("工具栏 丢弃 %s 原因=不是 Claude 群 tool=%s", what, bound.tool)
+        from .fleet.toolkit import TOOLBAR_TOOLS
+
+        if bound.tool not in TOOLBAR_TOOLS:
+            logger.info("工具栏 丢弃 %s 原因=这家不装工具栏 tool=%s", what, bound.tool)
             return None
         return bound
 
@@ -7861,7 +7865,7 @@ class Bridge:
                           or os.path.expanduser("~/.carher-feishu-agent"),
                           self._on_toolbar_click)
         except Exception:  # noqa: BLE001
-            logger.info("群工具栏没起来，Claude 会话群里没有快捷按钮", exc_info=True)
+            logger.info("群工具栏没起来，会话群里没有快捷按钮", exc_info=True)
         # 第 32 轮：上次被重启打断的那一轮，等长连接连上后接着做（`bridge/inflight.py`）。
         # 钩子上面已经装好；连上之前不续 —— 续了也发不出「我让它接着做」和结果。
         threading.Thread(target=self._resume_after_restart_when_connected, args=(loop,),

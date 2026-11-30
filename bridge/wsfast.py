@@ -180,6 +180,100 @@ class LoopProbe:
         return 0.0
 
 
+# ---------- 1.14.0：网络一恢复就重连，不等这一拍睡完 ----------
+#
+# 11-30 早上实测：合盖用电池，07:12 断线到 08:22 恢复，重连失败 15 次。两次重连之间隔 1~2 分钟，
+# 远大于夹好的 15 秒 —— 因为 `asyncio.sleep(_reconnect_interval)` 跑的是 monotonic 时钟，
+# 电脑一睡它就停，醒来接着睡剩下的那截；DarkWake 期间网络又没起来，这一次照样失败。
+# 08:22:16 真醒来、08:22:22 第 15 次还没等到网络、08:22:37 才连上 —— 多等了 15 秒左右。
+#
+# 修法：重连间隔那一拍改成**每秒看一眼网络**（解析飞书长连接的域名，系统 DNS 缓存命中时
+# 不到 1 毫秒）。原来解析不出、现在解析出来了 ⇒ 网络刚恢复 ⇒ 立刻结束这一拍去重连。
+# 网络一直通（连接被服务端踢掉）⇒ 照原来的间隔，不变快、不狂刷服务端。
+# 🔴 只缩短**等待**，不改重连次数（仍然无限）、不改 SDK 的 `_reconnect` 本身。
+
+# 真 asyncio.sleep：SDK 模块里的 `asyncio` 换成代理之后，这里还要用原版
+_REAL_SLEEP = asyncio.sleep
+NET_PROBE_HOST = "open.feishu.cn"
+NET_PROBE_PORT = 443
+NET_PROBE_EVERY_SEC = 1.0
+NET_PROBE_TIMEOUT_SEC = 2.0
+
+
+def network_ready(host: str = NET_PROBE_HOST, port: int = NET_PROBE_PORT) -> bool:
+    """飞书的域名现在解析得出来吗。解析不出（断网 / DNS 没起来）⇒ False。"""
+    import socket
+
+    try:
+        return bool(socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP))
+    except (OSError, UnicodeError):
+        return False
+
+
+async def wait_for_retry(interval: float, probe: Callable[[], bool] | None = None,
+                         every: float = NET_PROBE_EVERY_SEC, clock: Callable[[], float] = time.monotonic,
+                         sleep: Callable[[float], Any] | None = None) -> str:
+    """重连失败后等下一次的那一拍：最多 `interval` 秒；中途网络从「不通」变「通」⇒ 立刻返回。
+
+    返回 `"net-back"`（网络刚恢复，提前结束）或 `"interval"`（等满）。
+    探测本身放到线程池里做（`getaddrinfo` 是阻塞调用，不能卡 SDK 的事件循环），每次最多 2 秒。
+    """
+    probe = probe or network_ready
+    sleep = sleep or _REAL_SLEEP
+    loop = asyncio.get_running_loop()
+    deadline = clock() + max(0.0, float(interval or 0))
+    was_down = None
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            return "interval"
+        try:
+            up = await asyncio.wait_for(loop.run_in_executor(None, probe), NET_PROBE_TIMEOUT_SEC)
+        except Exception:  # noqa: BLE001 —— 探不出来 = 当不通
+            up = False
+        if up and was_down:
+            return "net-back"
+        was_down = not up
+        left = deadline - clock()
+        if left <= 0:
+            return "interval"
+        await sleep(min(every, left))
+
+
+def _patch_retry_wait(sdk_module: Any) -> bool:
+    """把 SDK 重连循环里那句 `asyncio.sleep(self._reconnect_interval)` 换成 `wait_for_retry`。
+
+    只换 `_reconnect` 里的等待：SDK 模块里引用的是 `asyncio` 这个名字，给它换一个只改 `sleep` 的代理，
+    其余属性原样转给真 `asyncio`。认不出就不换（返回 False）—— 宁可慢，不能起不来。
+    """
+    real = getattr(sdk_module, "asyncio", None)
+    if real is None or getattr(real, "_sn_retry_proxy", False):
+        return bool(real is not None)
+
+    class _AsyncioProxy:
+        _sn_retry_proxy = True
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        @staticmethod
+        async def sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+            # 只拦重连间隔那一拍（夹过之后是 MAX_INTERVAL 以内、且是从 `_reconnect` 里来的）
+            frame = sys._getframe(1)
+            if frame is not None and frame.f_code.co_name == "_reconnect" and not args and not kwargs:
+                why = await wait_for_retry(delay)
+                if why == "net-back":
+                    logger.info("网络刚恢复，马上重连飞书（不等这一拍）")
+                return None
+            return await real.sleep(delay, *args, **kwargs)
+
+    try:
+        sdk_module.asyncio = _AsyncioProxy()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def make_client(app_id: str, app_secret: str, **kwargs: Any) -> Any:
     """造一个重连快的 `lark.ws.Client`。
 
@@ -189,6 +283,11 @@ def make_client(app_id: str, app_secret: str, **kwargs: Any) -> Any:
     import lark_oapi as lark
 
     base = lark.ws.Client
+    try:
+        if not _patch_retry_wait(sys.modules.get(base.__module__)):
+            logger.info("这个版本的飞书 SDK 认不出重连等待，网络恢复后要等满一拍才重连")
+    except Exception:  # noqa: BLE001
+        logger.info("重连等待没换上，网络恢复后要等满一拍才重连", exc_info=True)
 
     try:
         class _FastReconnect(base):  # type: ignore[misc,valid-type]

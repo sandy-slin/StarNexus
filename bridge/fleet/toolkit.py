@@ -5,7 +5,8 @@
 1. **供给**：`GET /im/v1/toolkits` 列出本应用的组件 → 按 `action_key` + 我们自己的 webhook 认出自己的 →
    缺的 `POST` 建（`toolkit_type="call_back"`）→ 落盘 `~/.carher-feishu-agent/toolkit.json`（0600）。
    按钮表 + webhook 基址的指纹没变、5 个 id 都在 ⇒ 一个请求都不发。
-2. **补绑**：`chat_binds.json` 里 `tool == "claude"` 且 `on` 的群 ⇒ `PUT /im/v1/chats/:id {"toolkit_ids": 全量}`。
+2. **补绑**：`chat_binds.json` 里 `tool` 在 `TOOLBAR_TOOLS`（claude / codex / opencode）且 `on` 的群
+   ⇒ `PUT /im/v1/chats/:id {"toolkit_ids": 全量}`。1.14.0 起 Codex、opencode 群也绑（11-30 林森要求）。
    替换还是追加 11-16 没验证 ⇒ 每次都发全量。绑过同一套的跳过；单个群失败就跳过它。
 3. **轮询**：飞书点击只能回调公网 webhook（`call_back` 不填 webhook ⇒ 232001），而且回调**没有签名头**
    ⇒ 198 上的收件箱 `/her-tk/` 按随机 `hook_id` 收下，桥带 `poll_key` 长轮询取走。
@@ -45,6 +46,9 @@ TOOLKIT_BUTTONS = (
     ("changes", "📂 改动"),
 )
 ACTIONS = frozenset(key for key, _ in TOOLKIT_BUTTONS)
+# 哪几家的会话群装这排按钮。五个按钮背后都是通用处理器（/stop、发一句话、模型卡、详情卡、git 改动），
+# 三家都支持。Cursor 只能单向发，不装。
+TOOLBAR_TOOLS = frozenset({"claude", "codex", "opencode"})
 # 飞书「没这个 scope」。GET /im/v1/toolkits 只认 `im:chat`（11-16 实测）。
 PERMISSION_CODES = frozenset({99991672, 99991679})
 
@@ -382,13 +386,13 @@ class Toolkit:
 
     # ----- 补绑 -----
 
-    def _claude_chats(self) -> list:
-        """chat_binds.json 里 tool == claude 且 on 的群（只读）。"""
+    def _toolbar_chats(self) -> list:
+        """chat_binds.json 里 tool 在 TOOLBAR_TOOLS 且 on 的群（只读）。"""
         try:
             from .chatbind import ChatBinds
 
             binds = ChatBinds(os.path.join(self.home, "chat_binds.json"))
-            return [b.chat_id for b in binds.all() if b.tool == "claude" and b.on]
+            return [b.chat_id for b in binds.all() if b.tool in TOOLBAR_TOOLS and b.on]
         except Exception:  # noqa: BLE001
             logger.info("工具栏读不出群绑定", exc_info=True)
             return []
@@ -420,7 +424,7 @@ class Toolkit:
         try:
             if not self.ids():
                 return got
-            for chat in self._claude_chats():
+            for chat in self._toolbar_chats():
                 got[chat] = self.bind_chat(chat)
                 if got[chat] == NO_PERM:
                     break
@@ -429,9 +433,9 @@ class Toolkit:
         return got
 
     def ensure_bound(self, chat_id: str) -> str:
-        """建群之后调：只绑 chat_binds 里 claude + on 的群。"""
+        """建群之后调：只绑 chat_binds 里 TOOLBAR_TOOLS + on 的群。"""
         try:
-            if chat_id not in self._claude_chats():
+            if chat_id not in self._toolbar_chats():
                 return FAILED
             return self.bind_chat(chat_id)
         except Exception:  # noqa: BLE001

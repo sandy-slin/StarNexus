@@ -136,3 +136,39 @@ class PollTest(unittest.TestCase):
 
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)
+
+
+class ToolbarChatsTest(unittest.TestCase):
+    """1.14.0：Codex、opencode 会话群也装工具栏；Cursor 和解绑过的群不装。"""
+
+    def _home_with_binds(self, binds):
+        import json
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, "chat_binds.json"), "w", encoding="utf-8") as fh:
+            json.dump({"binds": binds}, fh)
+        return home
+
+    def _bind(self, tool, on=True):
+        return {"tool": tool, "id": "s-" + tool, "name": "SN·" + tool, "created_at": 0, "on": on}
+
+    def test_claude_codex_opencode_on_are_bound(self):
+        chats = {"oc_" + c * 20: self._bind(t) for c, t in
+                 (("a", "claude"), ("b", "codex"), ("c", "opencode"), ("d", "cursor"))}
+        chats["oc_" + "e" * 20] = self._bind("codex", on=False)
+        kit = tk.Toolkit("cli_x", self._home_with_binds(chats), feishu=lambda *a, **k: {"code": 0})
+        got = set(kit._toolbar_chats())
+        self.assertEqual(got, {"oc_" + "a" * 20, "oc_" + "b" * 20, "oc_" + "c" * 20})
+
+    def test_ensure_bound_accepts_codex_group(self):
+        chat = "oc_" + "b" * 20
+        kit = tk.Toolkit("cli_x", self._home_with_binds({chat: self._bind("codex")}),
+                         feishu=lambda *a, **k: {"code": 0})
+        kit.bind_chat = lambda cid, force=False: tk.OK if cid == chat else tk.FAILED
+        self.assertEqual(kit.ensure_bound(chat), tk.OK)
+
+    def test_ensure_bound_rejects_cursor_group(self):
+        chat = "oc_" + "d" * 20
+        kit = tk.Toolkit("cli_x", self._home_with_binds({chat: self._bind("cursor")}),
+                         feishu=lambda *a, **k: {"code": 0})
+        kit.bind_chat = lambda cid, force=False: tk.OK
+        self.assertEqual(kit.ensure_bound(chat), tk.FAILED)

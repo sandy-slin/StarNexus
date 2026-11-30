@@ -1,7 +1,7 @@
 """工具栏点击 → StarNexus 已有处理器的路由（app.py，借鉴官方 20261123 第 37 轮，适配移植）。
 
 用 `Bridge.__new__` 装一个最小 Bridge，验证闸门和每个按钮路由到的处理器，不碰飞书 / asyncio loop：
-- `_toolbar_bound` 闸门：主人 + 群绑的是 claude + on。
+- `_toolbar_bound` 闸门：主人 + 群绑的是 claude / codex / opencode + on（1.14.0 起 Codex、opencode 也装）。
 - 5 个 `_toolbar_*` 分派到：/stop、relay「接着干」、已有模型卡、详情卡、git 改动。
   （只验「调到了哪条已有的路」，不重测那些路自己的逻辑 —— 它们各有单测。）
 """
@@ -37,8 +37,13 @@ class ToolbarGateTest(unittest.TestCase):
         b = _bridge(_bound())
         self.assertIsNone(b._toolbar_bound(CHAT, "ou_someone_else", "stop"))
 
-    def test_rejects_non_claude_group(self):
-        b = _bridge(_bound(tool="codex"))
+    def test_accepts_codex_and_opencode_groups(self):
+        for tool in ("codex", "opencode"):
+            b = _bridge(_bound(tool=tool))
+            self.assertIsNotNone(b._toolbar_bound(CHAT, OWNER, "stop"), tool)
+
+    def test_rejects_cursor_group(self):
+        b = _bridge(_bound(tool="cursor"))
         self.assertIsNone(b._toolbar_bound(CHAT, OWNER, "stop"))
 
     def test_rejects_unbound_group(self):
