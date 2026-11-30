@@ -217,8 +217,9 @@ class Deployer:
     def run_tests(self, release_dir: str) -> tuple:
         res = self.sh([self.python, "-m", "unittest", "discover", "-s", "tests", "-t", "."], cwd=release_dir,
                       timeout=900, unset=("CARHER_HOOK_FLAVOR", "CARHER_APPROVAL_DIR"))
-        tail = [s for s in (res.stderr or "").strip().splitlines()[-3:] if s.strip()]
-        return res.returncode == 0, " / ".join(tail)
+        lines = (res.stderr or "").strip().splitlines()
+        summary = [s for s in lines if s.startswith(("Ran ", "OK", "FAILED"))] or lines[-2:]
+        return res.returncode == 0, " / ".join(summary)
 
     # ---------- 3. 切换 ----------
 
@@ -372,10 +373,10 @@ class Deployer:
         guard = os.path.join(self.home, "launch-guard.sh")
         os.makedirs(os.path.join(target, "installers"))
         shutil.copy2(os.path.realpath(guard), os.path.join(target, "installers", "launch-guard.sh"))
-        tools_src = os.path.join(self.work, "selfupgrade.py")
-        if os.path.exists(tools_src):
-            os.makedirs(os.path.join(target, "tools"))
-            shutil.copy2(tools_src, os.path.join(target, "tools", "selfupgrade.py"))
+        here = os.path.dirname(os.path.abspath(__file__))
+        os.makedirs(os.path.join(target, "tools"))
+        for script in ("deploy.py", "selfupgrade.py"):
+            shutil.copy2(os.path.join(here, script), os.path.join(target, "tools", script))
         meta = dict(meta, name=name, source="adopted",
                     deployed_at=datetime.datetime.fromtimestamp(self.now()).isoformat(timespec="seconds"))
         with open(os.path.join(target, "RELEASE.json"), "w", encoding="utf-8") as fh:

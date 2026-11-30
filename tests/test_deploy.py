@@ -82,7 +82,8 @@ class FakeService:
         if "unittest" in argv:
             self.test_env = env
             out.returncode = 0 if self.tests_ok else 1
-            out.stderr = "Ran 9 tests\n\nOK" if self.tests_ok else "FAILED (failures=2)"
+            out.stderr = ("Task was destroyed\nRan 9 tests\n\nOK\nRuntimeWarning: noise" if self.tests_ok
+                          else "FAILED (failures=2)")
             return out
         if argv[:2] == ["launchctl", "kickstart"]:
             self.pid += 1
@@ -146,6 +147,9 @@ class AdoptTest(DeployBase):
         self.assertEqual(self.code(), "V1")
         info = dep.release_info(dep.current_release())
         self.assertEqual((info["source"], info["commit"]), ("adopted", self.c1))
+        rel = os.path.join(self.home, "releases", dep.current_release())
+        self.assertTrue(os.path.isfile(os.path.join(rel, "tools", "deploy.py")))
+        self.assertTrue(os.path.isfile(os.path.join(rel, "tools", "selfupgrade.py")))
         self.assertIn("已经迁移过", dep.adopt("x", {}))
 
     def test_dp02_deploy_refuses_before_adopt(self):
@@ -166,6 +170,8 @@ class LocalDeployTest(DeployBase):
         self.assertEqual(self.code(), "V2")
         info = dep.release_info(dep.current_release())
         self.assertEqual((info["source"], info["commit"], info["trigger"]), ("local", c2, "开发者测试"))
+        self.assertEqual(dep.run_tests(os.path.join(self.home, "releases", dep.current_release())),
+                         (True, "Ran 9 tests / OK"))
 
     def test_dp04_release_only_ships_runtime_files(self):
         svc, dep = self.make()
