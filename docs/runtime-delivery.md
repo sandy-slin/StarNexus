@@ -5,15 +5,15 @@
 1. 先跑针对性测试、语法检查和 `git diff --check`。
 2. 用项目虚拟环境跑完整测试；依赖缺失时记录环境阻塞，不把部分通过写成全量通过。
 3. 将代码、测试、文档等交付物加入 Git，提交并记录完整 SHA。
-4. 备份 `~/.carher-feishu-agent/bridge`，同步仓库 `bridge/`。
-5. 至少核对 `bridge/botmenu.py` 和 `bridge/menu_heal.py` 的文件哈希。
-6. 重启 `com.carher.feishu-agent`，确认 launchd 为 `running`，日志出现飞书连接成功。
+4. 部署这个提交：`~/.carher-feishu-agent/venv/bin/python ~/.carher-feishu-agent/current/tools/deploy.py --from local --repo <工作区>`。它导出到 `releases/`、跑测试、切 `current`、重启、确认连上飞书，起不来自动切回（见 [`selfupgrade.md`](selfupgrade.md)）。
+5. `deploy.py --status` 核对 `current` 指向刚才的提交。
+6. 确认 launchd 为 `running`，日志出现飞书连接成功（第 4 步已自动检查，这里人工再看一眼）。
 7. 按 [`computer-use.md`](computer-use.md) 做真实验收，按 [`menu-update.md`](menu-update.md) 做菜单验收。
 8. 跑真机回归 `SN_DM_CHAT=<林森和 Her remote · Pro 的私聊 chat_id> python3 -u tests/live/live_regression.py`：以林森身份经 lark-cli 发命令、读回群消息判定，覆盖新建 Claude / Codex 会话、群里接着聊、/find。要在前台跑（后台跑会随 shell 退出被杀掉）；它只证明服务端结果，卡片点按和客户端画面仍按第 7 步用 Computer Use 复核。
 
 ## 不让安装包覆盖仓库代码
 
-本机运行目录用仓库代码同步，不走安装包。`~/.carher-feishu-agent/.local-deploy` 存在时，自动更新一律跳过（`bridge/selfupdate.py`）。2026-11-17 04:43 发生过一次：自动更新装回 20261116 的旧包，覆盖了已修好的 `codex queue` 参数等改动，群里发给 Codex 的消息全部失败。这个标记文件不要删；每次同步后核对一次关键文件里的新函数还在。升级只走 GitHub 标签，见 [`selfupgrade.md`](selfupgrade.md)。
+本机运行目录只装仓库里已提交的版本（`releases/` + `current`），不走安装包。`~/.carher-feishu-agent/.local-deploy` 存在时，自动更新一律跳过（`bridge/selfupdate.py`）。2026-11-17 04:43 发生过一次：自动更新装回 20261116 的旧包，覆盖了已修好的 `codex queue` 参数等改动，群里发给 Codex 的消息全部失败。这个标记文件不要删；每次同步后核对一次关键文件里的新函数还在。升级只走 GitHub 标签，见 [`selfupgrade.md`](selfupgrade.md)。
 
 ## Git 交付门禁
 
