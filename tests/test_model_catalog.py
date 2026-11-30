@@ -33,7 +33,7 @@ class CatalogFixture(unittest.TestCase):
             {"slug": "gpt-6-sol", "visibility": "list", "priority": 2,
              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}]},
             {"slug": "hidden", "visibility": "hide", "priority": 1}]})
-        self.catalog = Catalog(self.claude, self.codex_home)
+        self.catalog = Catalog(self.claude, self.codex_home, fetch=_offline, background=False)
         self.prefs_path = os.path.join(root, "model_prefs.json")
         self.prefs = ModelPrefs(self.prefs_path, self.catalog)
 
@@ -50,9 +50,107 @@ class CatalogTest(CatalogFixture):
         self.assertEqual(self.catalog.efforts("codex", "gpt-6-luna"), ("low", "medium", "max"))
 
     def test_fallback_when_config_missing(self):
-        empty = Catalog("/nonexistent/settings.json", "/nonexistent/codex")
+        empty = Catalog("/nonexistent/settings.json", "/nonexistent/codex", fetch=_offline, background=False)
         self.assertIn("claude-sonnet-5-5", empty.names("claude"))
         self.assertIn("gpt-6-sol", empty.names("codex"))
+        self.assertEqual(empty.source["claude"], "builtin")
+
+
+# 网关 /v1/models 的真实形状（2026-12-01 实测名单的子集）
+GATEWAY_IDS = [
+    "auto", "claude-haiku-4-5", "claude-haiku-5-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
+    "claude-opus-5", "claude-opus-5-5", "claude-sonnet-4-6", "claude-sonnet-5", "claude-sonnet-5-5",
+    "codex-auto-review", "composer-2.5-fast", "deepseek-v4.1-flash", "gemini-3.8-flash", "glm-5.3-flash",
+    "glm-5.4", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol",
+    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-image-2", "gpt-reserve", "grok-4.20",
+    "grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7", "grok-build-0.1", "grok-imagine", "grok-imagine-image-2.0",
+    "kimi-k3", "qwen3-coder-next", "zai-claude-glm-5.4", "glm-5.3-flash-high", "grok-4.6-latest", "cr-g-5.6-pro",
+]
+
+
+def _offline(tool):
+    raise OSError("测试里不联网")
+
+
+class CurateTest(unittest.TestCase):
+    def test_claude_and_openai_six_others_two(self):
+        from bridge.fleet.catalog import curate
+
+        got = curate(GATEWAY_IDS)
+        self.assertEqual(got[:6], ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+                                   "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8"))
+        self.assertEqual(got[6:12], ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+                                     "gpt-6-astra", "gpt-6-sol"))
+        self.assertEqual(got[12:], ("gemini-3.8-flash", "grok-4.7", "grok-4.6", "glm-5.4", "glm-5.3-flash",
+                                    "deepseek-v4.1-flash", "kimi-k3", "qwen3-coder-next", "composer-2.5-fast"))
+
+    def test_drops_images_aliases_and_unknown_routes(self):
+        from bridge.fleet.catalog import curate
+
+        got = curate(GATEWAY_IDS)
+        for name in ("auto", "gpt-image-2", "gpt-reserve", "grok-imagine", "grok-build-0.1", "codex-auto-review",
+                     "zai-claude-glm-5.4", "glm-5.3-flash-high", "grok-4.6-latest", "cr-g-5.6-pro", "-bad"):
+            self.assertNotIn(name, got)
+
+    def test_versions_compare_as_decimals(self):
+        from bridge.fleet.catalog import curate
+
+        self.assertEqual(curate(["grok-4.20", "grok-4.3", "grok-4.7"]), ("grok-4.7", "grok-4.3"))
+        self.assertEqual(curate(["gpt-6-sol", "gpt-6.1-sol", "gpt-5.5"])[0], "gpt-6.1-sol")
+
+
+class LiveCatalogTest(CatalogFixture):
+    def _catalog(self, fetch, **kw):
+        self.cache = os.path.join(self.tmp.name, "models_cache.json")
+        return Catalog(self.claude, self.codex_home, cache_path=self.cache, fetch=fetch, background=False, **kw)
+
+    def test_live_list_wins_and_is_cached_to_disk(self):
+        catalog = self._catalog(lambda tool: GATEWAY_IDS)
+        self.assertEqual(catalog.names("claude")[0], "claude-opus-5-5")
+        self.assertEqual(catalog.source["claude"], "live")
+        with open(self.cache, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["claude"]["ids"], GATEWAY_IDS)
+
+    def test_upstream_failure_uses_disk_cache(self):
+        self._catalog(lambda tool: GATEWAY_IDS).names("claude")
+        down = self._catalog(_offline)
+        self.assertEqual(down.names("claude"), self._catalog(lambda tool: GATEWAY_IDS).names("claude"))
+        self.assertEqual(down.source["claude"], "cache")
+
+    def test_no_cache_falls_back_to_local_config(self):
+        catalog = self._catalog(_offline)
+        self.assertEqual(catalog.names("claude"), ("claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-sol"))
+        self.assertEqual(catalog.source["claude"], "config")
+
+    def test_codex_efforts_come_from_local_catalog_even_hidden(self):
+        catalog = self._catalog(lambda tool: ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
+        self.assertEqual(catalog.efforts("codex", "gpt-6-sol"), ("low", "ultra"))
+        self.assertEqual(catalog.efforts("codex", "gpt-6.1-sol"), ("low", "medium", "high", "xhigh"))
+
+    def test_stale_memory_returns_old_list_then_refreshes_in_background(self):
+        from tests.helpers import Clock
+
+        clock = Clock()
+        lists = [["claude-opus-5"], ["claude-opus-5-5"]]
+        cache = os.path.join(self.tmp.name, "models_cache.json")
+        catalog = Catalog(self.claude, self.codex_home, now=clock, cache_path=cache,
+                          fetch=lambda tool: lists.pop(0), background=True)
+        self.assertEqual(catalog.names("claude"), ("claude-opus-5",))
+        clock.tick(61)
+        self.assertEqual(catalog.names("claude"), ("claude-opus-5",))  # 先回旧的，不等网络
+        for thread in __import__("threading").enumerate():
+            if thread.name == "catalog-claude":
+                thread.join(5)
+        self.assertEqual(catalog.names("claude"), ("claude-opus-5-5",))
+
+    def test_upstream_reads_claude_env_and_codex_provider(self):
+        write(self.claude, {"env": {"ANTHROPIC_BASE_URL": "https://gw.example/pro/", "ANTHROPIC_API_KEY": "k1"}})
+        write(os.path.join(self.codex_home, "config.toml"),
+              'model_provider = "p"\n[model_providers.p]\nbase_url = "http://127.0.0.1:9/v1"\n'
+              'experimental_bearer_token = "k2"\n')
+        catalog = self._catalog(_offline)
+        self.assertEqual(catalog.upstream("claude"), ("https://gw.example/pro/v1/models?limit=1000", "k1"))
+        self.assertEqual(catalog.upstream("codex"), ("http://127.0.0.1:9/v1/models", "k2"))
 
 
 class NativeModelTest(CatalogFixture):
