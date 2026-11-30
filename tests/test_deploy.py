@@ -303,6 +303,43 @@ class GithubDeployTest(DeployBase):
         self.assertIn("x.y.z", dep.deploy("github", "main")["detail"])
 
 
+class NetRetryTest(DeployBase):
+    def flaky(self, svc, failures, *, hang=False):
+        real = svc.run
+        left = {"n": failures}
+
+        def run(argv, **kw):
+            if argv[:1] == ["git"] and ("fetch" in argv or "ls-remote" in argv) and left["n"] > 0:
+                left["n"] -= 1
+                svc.calls.append(list(argv))
+                if hang:
+                    raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+                return SimpleNamespace(returncode=255, stdout="", stderr="port 443: Operation timed out")
+            return real(argv, **kw)
+        return run
+
+    def test_dp19_github_fetch_retries_after_timeout(self):
+        svc, dep = self.make()
+        self.adopt_v1(dep)
+        c2 = commit_change(self.repo, "V2", tag="1.1.0")
+        dep.run = self.flaky(svc, 2, hang=True)
+        result = dep.deploy("github", "1.1.0", trigger="定时")
+        self.assertEqual(result["outcome"], "deployed")
+        self.assertEqual(dep.current_release(), "1.1.0-" + c2[:7])
+        self.assertEqual(sum(1 for c in svc.calls if "fetch" in c), 3)
+
+    def test_dp20_github_fetch_gives_up_after_three_tries(self):
+        svc, dep = self.make()
+        self.adopt_v1(dep)
+        commit_change(self.repo, "V2", tag="1.1.0")
+        dep.run = self.flaky(svc, 9)
+        result = dep.deploy("github", "1.1.0", trigger="定时")
+        self.assertEqual(result["outcome"], "failed")
+        self.assertIn("443", result["detail"])
+        self.assertEqual(sum(1 for c in svc.calls if "fetch" in c), deploy.NET_TRIES)
+        self.assertEqual(self.code(), "V1")
+
+
 class NotifyTest(DeployBase):
     def test_dp16_message_names_bot_host_trigger_and_version(self):
         svc, dep = self.make()
@@ -390,6 +427,13 @@ class UpgradeTest(DeployBase):
         self.assertEqual(up.tick(now=True), "installed")
         self.assertEqual(self.code(), "V2")
         self.assertIn("--now", self.notes[-1])
+
+    def test_up15_ls_remote_retries_then_installs(self):
+        svc, dep, up = self.make_up()
+        c2 = commit_change(self.repo, "V2", tag="1.1.0")
+        dep.run = NetRetryTest.flaky(self, svc, 1)
+        self.assertEqual(up.tick(), "installed")
+        self.assertEqual(dep.current_release(), "1.1.0-" + c2[:7])
 
     def test_up08_dry_run_does_nothing(self):
         svc, dep, up = self.make_up()

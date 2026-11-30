@@ -138,7 +138,7 @@ class Upgrader:
     # ---------- 主流程 ----------
 
     def check(self) -> tuple:
-        res = self.deployer.sh(["git", "ls-remote", "--tags", self.repo], timeout=60)
+        res = self.deployer.net(["git", "ls-remote", "--tags", self.repo], timeout=60)
         if res.returncode != 0:
             raise RuntimeError("连不上 GitHub：" + (res.stderr or "").strip()[:200])
         return newest_tag(res.stdout)

@@ -81,7 +81,7 @@ launchctl kickstart gui/$(id -u)/com.starnexus.selfupgrade
 
 ## 坑
 
-- 本网络到 `github.com:22` 常超时：`~/.ssh/config` 里 `Host github.com` 改走 `ssh.github.com:443`。
+- 本网络到 `github.com:22` 常超时：`~/.ssh/config` 里 `Host github.com` 改走 `ssh.github.com:443`。443 偶尔也会在握手阶段卡住约 90 秒，所以访问 GitHub 的 `ls-remote` / `fetch` 每次都有硬超时，失败或卡住隔 10 秒重试，最多 3 次；3 次都不行才算这一轮失败（不记坏版本，下一轮再试）。
 - 从挂在 bridge 下面的会话（飞书里让 Claude/Codex 部署）直接跑 `deploy.py`，重启服务时会把部署进程一起杀掉。这种情况用定时任务跑：`launchctl kickstart gui/$(id -u)/com.starnexus.selfupgrade`（装标签），或 `launchctl submit` 一个一次性任务。从 Codex App / 终端起的会话不受影响。
 - 首次迁移（只做一次）：`$P tools/deploy.py --adopt <tag>-<提交前 7 位>`，把现有 `bridge/` 原样登记成第一个版本并换成链接，不重启服务；原目录改名为 `bridge.pre-adopt-<时间>`。
 
@@ -96,5 +96,6 @@ launchctl kickstart gui/$(id -u)/com.starnexus.selfupgrade
 | 编号 | 用例 | 结果 |
 |---|---|---|
 | DP-01~DP-18 | 单元测试（`tests/test_deploy.py`，真 git 仓库 + 真文件系统）：迁移不改代码、未迁移拒绝部署、本地提交部署并切 current、只导出运行需要的文件、带标签按标签命名、有未提交改动拒绝、测试不过不切且删目录、测试不继承钩子环境变量、起不来切回、启动后崩溃切回、只留 3 个版本、同一版本不重启、重启前清守卫计数、GitHub 标签进镜像、GitHub 只认 x.y.z、通知写明 Bot/版本/提交/触发者、通知群来自配置、手动回滚 | 通过 |
+| DP-19~DP-20、UP-15 | 单元测试：GitHub 取标签卡住 / 超时后重试成功、3 次都失败不切版本并报失败、查标签失败一次后重试装上 | 通过 |
 | UP-01~UP-14 | 单元测试：标签排序、已是最新、新标签经部署器装上并登记、测试不过记坏版本、回滚记坏版本、取代码失败不记坏版本、忙时等 / `--now` 照装、只看不装、不向官方上报、「更新」回话 | 通过 |
 | 1.2.x~1.14.0 | 旧的 rsync 覆盖式升级（UP-16~UP-25 真机记录见 git 历史 `docs/selfupgrade.md`） | 已被 1.15.0 取代 |

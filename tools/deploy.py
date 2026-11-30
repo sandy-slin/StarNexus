@@ -49,6 +49,9 @@ TAG_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 START_WAIT_SEC = 90
 STABLE_SEC = 180
 KEEP_RELEASES = 3
+NET_TRIES = 3
+NET_TIMEOUT_SEC = 90
+NET_BACKOFF_SEC = 10
 # 只导出跑起来和验证需要的：bridge/ 代码、tests/（部署前在新目录里跑）、启动守卫、部署/升级脚本。
 EXPORT_PATHS = ("bridge", "tests", "installers/launch-guard.sh", "tools/deploy.py", "tools/selfupgrade.py")
 SSH = ("ssh -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "
@@ -95,6 +98,22 @@ class Deployer:
         for key in unset:
             merged.pop(key, None)
         return self.run(argv, cwd=cwd or None, env=merged, capture_output=True, text=True, timeout=timeout)
+
+    def net(self, argv: list, *, timeout: float = NET_TIMEOUT_SEC, tries: int = NET_TRIES):
+        """访问 GitHub 的 git 命令：每次有硬超时，失败或卡住就等一会儿重试，最多 tries 次。"""
+        res = None
+        for attempt in range(1, tries + 1):
+            try:
+                res = self.sh(argv, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                res = subprocess.CompletedProcess(argv, 124, "", f"超过 {int(timeout)} 秒没响应")
+            if res.returncode == 0:
+                return res
+            if attempt < tries:
+                print(f"[deploy] 网络命令第 {attempt} 次失败，{NET_BACKOFF_SEC}s 后重试：{(res.stderr or '').strip()[:120]}",
+                      file=sys.stderr, flush=True)
+                self.sleep(NET_BACKOFF_SEC)
+        return res
 
     def git(self, repo: str, *args: str, timeout: float = 120):
         return self.sh(["git", "-C", repo, *args], timeout=timeout)
@@ -172,8 +191,8 @@ class Deployer:
                 res = self.sh(["git", "init", "-q", "--bare", mirror], timeout=30)
                 if res.returncode != 0:
                     raise DeployError("建本地镜像失败")
-            res = self.sh(["git", "-C", mirror, "fetch", "-q", "--depth", "1", self.repo_url,
-                           f"+refs/tags/{ref}:refs/tags/{ref}"], timeout=300)
+            res = self.net(["git", "-C", mirror, "fetch", "-q", "--depth", "1", self.repo_url,
+                            f"+refs/tags/{ref}:refs/tags/{ref}"], timeout=300)
             if res.returncode != 0:
                 raise DeployError("从 GitHub 取标签失败：" + (res.stderr or "").strip()[:200])
             commit = self.git(mirror, "rev-parse", f"refs/tags/{ref}^{{commit}}").stdout.strip()
