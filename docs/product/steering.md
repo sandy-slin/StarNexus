@@ -216,3 +216,7 @@ App 默认自己起私有的 `codex app-server`（stdio），那一轮跑在它�
 
 - <span style="color:red">App 要退出再打开一次才会连守护进程；在这之前，App 开着的会话仍然插不进，会退回排队（和现在一样）。</span>
 - <span style="color:red">守护进程模式是官方开关，但仍属实验功能。App 或 codex 升级后先跑 `codex_daemon_probe.py`；不通过就 `tools/codex_daemon_mode.py disable` 回到 App 默认模式，插话退回排队。</span>
+
+### 顺带修的：opencode 常驻服务停了插话静默失效
+
+12-01 真机回归 `steer_opencode` 失败：本机 opencode 常驻服务是 `stopped`，接着聊只好走 `--standalone`（私有服务，外面连不上），插话退回排队。`OpencodeAdapter._service_up()` 现在先 `opencode service start` 拉一次，拉起来就走常驻服务；拉不起来记时间，5 分钟内不再试。单测 `OpencodeServiceStartTest`。

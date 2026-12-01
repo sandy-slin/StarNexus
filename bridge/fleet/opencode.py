@@ -27,6 +27,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import urllib.parse
 from typing import Any, Callable, Optional
 
@@ -42,6 +43,7 @@ DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 STOPPED_BY_OWNER = "这一轮已按你的要求停下。会话还在，直接说下一句就能接着聊。"
 STEER_OK = "↪️ 已插进正在跑的这一轮，它做完手上这一步就会看到。"
 WHY_STEER_NOT_RUNNING = "这一轮已经结束或不是从飞书起的，插不进去。"
+SERVICE_START_BACKOFF_SEC = 300.0
 # 2026-11-17 实测：opencode 自己的默认模型（本机是 grok-4.6）走一次工具调用要 4~8 分钟，
 # 甚至一个「建个文件」都超时；`cpa-gui/gpt-5.6-luna` 同样的事 5 秒做完。
 # 默认用它，想换就设 CARHER_OPENCODE_MODEL。
@@ -206,14 +208,37 @@ class OpencodeAdapter(Adapter):
                     len(cands))
         return self._bin_pick
 
-    def _service_up(self) -> bool:
-        """本机常驻服务在不在。读不出来一律当不在（退回 `--standalone`，只是不能插话）。"""
+    def _service_status(self) -> bool:
         try:
             res = self.runner.run([self._bin(), "service", "status"], timeout=10)
         except Exception:  # noqa: BLE001
             return False
         out = str(getattr(res, "stdout", "") or "").strip()
         return getattr(res, "returncode", 1) == 0 and out.startswith("http")
+
+    def _service_up(self) -> bool:
+        """本机常驻服务在不在；不在就拉一次（1.17.1）。
+
+        插话只对跑在常驻服务里的那一轮有效（`--standalone` 的私有服务外面连不上）。
+        12-01 真机回归 steer_opencode 失败：常驻服务停了（`service status` 回 `stopped`），
+        这一轮只好走 `--standalone`，插话静默退回排队。所以先试着拉起来，拉不起来才退回。
+        拉起失败记时间，隔一段再试，不让每句话都多等。读不出来一律当不在。
+        """
+        if self._service_status():
+            return True
+        now = time.time()
+        if now - getattr(self, "_service_start_failed_at", 0.0) < SERVICE_START_BACKOFF_SEC:
+            return False
+        try:
+            self.runner.run([self._bin(), "service", "start"], timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+        if self._service_status():
+            logger.info("opencode 常驻服务 已拉起（插话要用）")
+            return True
+        self._service_start_failed_at = now
+        logger.info("opencode 常驻服务 拉不起来，这一轮走 --standalone，插不进只能排队")
+        return False
 
     def _api(self, method: str, path: str, data: Optional[dict] = None, timeout: float = 30) -> dict:
         argv = [self._bin(), "api", method, path]

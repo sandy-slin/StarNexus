@@ -21,8 +21,9 @@ def res(stdout="", rc=0):
 class FakeRunner:
     """按命令分派：service status / api / run。run 可以挂住，模拟一轮在跑。"""
 
-    def __init__(self, service=True, active=True, delivery="steer"):
+    def __init__(self, service=True, active=True, delivery="steer", startable=False):
         self.service, self.active, self.delivery = service, active, delivery
+        self.startable = startable
         self.calls = []
         self.release = threading.Event()
         self.running = threading.Event()
@@ -30,6 +31,10 @@ class FakeRunner:
     def run(self, argv, **kw):
         argv = list(argv)
         self.calls.append(argv)
+        if argv[1:3] == ["service", "start"]:
+            if self.startable:
+                self.service = True
+            return res("", 0 if self.startable else 1)
         if argv[1:3] == ["service", "status"]:
             return res("http://127.0.0.1:49374\n" if self.service else "", 0 if self.service else 1)
         if argv[1] == "api":
@@ -139,6 +144,30 @@ class OpencodeSteerTest(unittest.TestCase):
         self.assertEqual(stopped, [SID])
         runner.release.set()
         th.join(5)
+
+
+class OpencodeServiceStartTest(unittest.TestCase):
+    """1.17.1：常驻服务停了 ⇒ 先拉一次，拉起来就走服务（才插得进）；拉不起来退避。"""
+
+    def test_stopped_service_is_started(self):
+        runner = FakeRunner(service=False, startable=True)
+        ad = adapter(runner)
+        self.assertTrue(ad._service_up())
+        self.assertIn(["/bin/opencode", "service", "start"], runner.calls)
+
+    def test_start_failure_backs_off(self):
+        runner = FakeRunner(service=False, startable=False)
+        ad = adapter(runner)
+        self.assertFalse(ad._service_up())
+        self.assertFalse(ad._service_up())
+        starts = [c for c in runner.calls if c[1:3] == ["service", "start"]]
+        self.assertEqual(len(starts), 1)
+
+    def test_running_service_not_restarted(self):
+        runner = FakeRunner(service=True)
+        ad = adapter(runner)
+        self.assertTrue(ad._service_up())
+        self.assertFalse([c for c in runner.calls if c[1:3] == ["service", "start"]])
 
 
 if __name__ == "__main__":
