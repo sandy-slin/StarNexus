@@ -660,6 +660,12 @@ class Settings:
     # `[notify] waiting`：Claude 会话进入「等你」时往主人单聊推卡（bridge/fleet/notify.py）。默认开。
     notify_waiting: bool = True
     notify_group: bool = True
+    # 1.17.0 多账号。没有 `[instance]` 这一节 = 只有一个账号（老配置），行为和以前一字不差。
+    # `multi`：有 `[instance]` 这一节 ⇒ 和别的账号共用会话，发消息前拿跨进程的会话锁。
+    # `instance`（`[instance] name`）：空 ⇒ 单实例锁、桥自己的 Claude 配置目录仍用老路径（主账号就这么配，
+    # 已有数据不挪）；写了 ⇒ 这两样按名字分开（第二个账号）。会话还是同一批：都扫 ~/.claude、~/.codex。
+    instance: str = ""
+    multi: bool = False
 
     @classmethod
     def load(cls, path: str) -> "Settings":
@@ -713,7 +719,28 @@ class Settings:
             custom_rules=tuple(raw.get("review", {}).get("deny_patterns") or []),
             notify_waiting=_truthy((raw.get("notify") or {}).get("waiting", True)),
             notify_group=_truthy((raw.get("notify") or {}).get("group", True)),
+            instance=_instance_name((raw.get("instance") or {}).get("name", "")),
+            multi=isinstance(raw.get("instance"), dict),
         )
+
+
+_INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# 多账号时几个实例共用的会话锁目录（每个会话一个 flock 文件，见 fleet/control.SessionFileLocks）
+SHARED_SESSION_LOCK_DIR = "~/.starnexus-locks/sessions"
+
+
+def _instance_name(value: object) -> str:
+    """`[instance] name` 只收小写字母数字和连字符（要拼进目录名）；不合法 ⇒ 拒绝启动，别悄悄当单账号跑。"""
+    name = str(value or "").strip()
+    if name and not _INSTANCE_RE.match(name):
+        raise PolicyError(f"[instance] name 只能用小写字母、数字和 -：{name[:40]!r}")
+    return name
+
+
+def bridge_claude_dir(instance: str) -> str:
+    """桥自己跑 Claude 用的配置目录。单账号 ⇒ 老路径 `~/.claude-feishu-bridge`（不变）；多账号各一份。"""
+    base = os.path.expanduser("~/.claude-feishu-bridge")
+    return base if not instance else f"{base}-{instance}"
 
 
 def _late_minutes(create_time, now: float | None = None) -> int:
@@ -744,7 +771,11 @@ class Bridge:
             .build()
         )
         self.replier = Replier(self.client, settings.max_reply_chars)
-        self.runner = ClaudeRunner(settings.policy)
+        # 单账号 ⇒ config_dir=None ⇒ runner 自己用老路径；多账号 ⇒ 每个实例一份
+        self.runner = ClaudeRunner(
+            settings.policy,
+            config_dir=bridge_claude_dir(settings.instance) if getattr(settings, "instance", "") else None,
+        )
         self.sessions = SessionStore(
             settings.policy.default_workspace, settings.session_idle_reset_min
         )
@@ -881,6 +912,9 @@ class Bridge:
                 bridge_home=self.runner.config_dir,
                 hook_settings=self._fleet_hook,
                 hook_path=self._hook_path,
+                # 多账号：几个实例共用一个会话锁目录（同一批会话）；单账号 ⇒ "" ⇒ 不加跨进程锁
+                session_lock_dir=(os.path.expanduser(SHARED_SESSION_LOCK_DIR)
+                                  if getattr(settings, "multi", False) else ""),
             )
         except Exception:  # noqa: BLE001
             logger.exception("会话总控没起来，/sessions 先用不了")
@@ -8830,15 +8864,16 @@ def _load_or_create_secret(home: str) -> bytes:
     return secret
 
 
-def _acquire_single_instance_lock() -> object:
+def _acquire_single_instance_lock(path: str | None = None) -> object:
     """飞书长连接是随机投递 —— 跑两个进程消息会随机漂走。用文件锁硬挡。
 
     Windows 没有 flock，换 msvcrt；细节在 osenv.py。
+    `path` 为 None（单账号）⇒ 老路径 `~/.feishu-agent-bridge.lock`；多账号每个实例一把（`instance_lock_path`）。
     """
     from .osenv import SingleInstanceError, acquire_single_instance
 
     try:
-        return acquire_single_instance()
+        return acquire_single_instance(path)
     except SingleInstanceError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -8858,8 +8893,14 @@ def main() -> None:
             f"没找到配置文件 {config_path}\n先 cp config.example.toml config.toml 再填。"
         )
 
-    lock = _acquire_single_instance_lock()  # 要一直持有，别让它被 GC
+    from .osenv import instance_lock_path
+
+    # 先读配置才知道是哪个实例（锁按实例分）；配置读不出照样抛，和以前一样起不来
     settings = Settings.load(config_path)
+    lock = _acquire_single_instance_lock(instance_lock_path(config_path, settings.instance))  # 要一直持有
+    if settings.multi:
+        logger.info("多账号模式：实例 %s（运行目录 %s）", settings.instance or "主账号",
+                    os.path.dirname(os.path.abspath(config_path)))
     bridge = Bridge(settings)
     try:
         bridge.run()

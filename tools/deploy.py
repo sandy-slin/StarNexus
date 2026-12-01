@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fcntl
+import glob
 import json
 import os
 import re
@@ -46,6 +47,8 @@ APP_HOME = os.path.expanduser("~/.carher-feishu-agent")
 REPO_URL = "git@github.com:sandy-slin/StarNexus.git"
 LABEL = "com.carher.feishu-agent"
 TAG_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+# 多账号（1.17.0）：别的账号的运行目录 = `<主目录>-<名字>`，launchd 标签 = `<主标签>.<名字>`
+INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 START_WAIT_SEC = 90
 STABLE_SEC = 180
 KEEP_RELEASES = 3
@@ -75,8 +78,9 @@ class Deployer:
     def __init__(self, home: str = APP_HOME, *, run: Callable = subprocess.run, sleep: Callable = time.sleep,
                  now: Callable = time.time, notify: Optional[Callable] = None, label: str = LABEL,
                  repo_url: str = REPO_URL, start_wait: int = START_WAIT_SEC, stable: int = STABLE_SEC,
-                 keep: int = KEEP_RELEASES) -> None:
+                 keep: int = KEEP_RELEASES, parent: Optional["Deployer"] = None) -> None:
         self.home = home
+        self.parent = parent
         self.run = run
         self.sleep = sleep
         self.now = now
@@ -86,7 +90,8 @@ class Deployer:
         self.notify = notify or self._notify_feishu
         self.releases = os.path.join(home, "releases")
         self.current = os.path.join(home, "current")
-        self.python = os.path.join(home, "venv", "bin", "python")
+        # 副实例共用主实例的 venv（副实例目录里不放 venv）
+        self.python = os.path.join((parent.home if parent else home), "venv", "bin", "python")
         self.log_path = os.path.join(home, "logs", "agent.log")
         self.work = os.path.join(home, "upgrade")
 
@@ -308,7 +313,12 @@ class Deployer:
             return self._finish(result, notify=True)
         if previous == name:
             result.update(outcome="unchanged", detail="current 已经是这个版本")
-            return self._finish(result)
+            self._finish(result)
+            # 主账号已经是这个版本，副账号可能还落后（比如刚加的账号）⇒ 照样跟上
+            self.deploy_siblings(result, repo_dir, source, ref,
+                                 {"tag": tag, "commit": commit, "source": source, "ref": ref or "HEAD",
+                                  "repo": repo_dir if source == "local" else self.repo_url})
+            return result
         meta = {"name": name, "tag": tag, "commit": commit, "source": source,
                 "ref": ref or "HEAD", "repo": repo_dir if source == "local" else self.repo_url,
                 "deployed_at": datetime.datetime.fromtimestamp(self.now()).isoformat(timespec="seconds"),
@@ -332,6 +342,85 @@ class Deployer:
         good, why = self.verify(offset, before_pid)
         if not good:
             log(f"新版本没起来（{why}），切回 {previous}")
+            self.point_to(previous)
+            mark = self.log_size()
+            self.restart()
+            back, _ = self.verify(mark, "", quick=True)
+            result.update(outcome="rolled_back", detail=f"{why}；已切回 {previous}"
+                          + ("，服务已恢复" if back else "，⚠️ 旧版本也没起来，需要人工处理"))
+            self._discard(name)
+            return self._finish(result, notify=True)
+        self.prune()
+        result.update(outcome="deployed", detail=f"上一个版本 {previous}")
+        self._finish(result, notify=True)
+        self.deploy_siblings(result, repo_dir, source, ref, meta)
+        return result
+
+    # ---------- 多账号（1.17.0）----------
+
+    def siblings(self) -> list:
+        """同一台机器上别的账号的运行目录：`<home>-<名字>/`，里面有 config.toml 和 current 链接。
+
+        只有一个账号 ⇒ 没有这样的目录 ⇒ 返回 []，部署流程和以前完全一样。
+        """
+        if self.parent:
+            return []  # 自己就是副实例：不再往下找
+        base = self.home.rstrip(os.sep)
+        out = []
+        for path in sorted(glob.glob(base + "-*")):
+            name = os.path.basename(path)[len(os.path.basename(base)) + 1:]
+            if (INSTANCE_RE.match(name) and os.path.isfile(os.path.join(path, "config.toml"))
+                    and os.path.islink(os.path.join(path, "current"))):
+                out.append((name, path))
+        return out
+
+    def sibling(self, name: str, path: str) -> "Deployer":
+        return Deployer(path, run=self.run, sleep=self.sleep, now=self.now, label=f"{self.label}.{name}",
+                        repo_url=self.repo_url, start_wait=self.start_wait, stable=self.stable, keep=self.keep,
+                        parent=self, notify=None if self.notify == self._notify_feishu else self.notify)
+
+    def deploy_siblings(self, result: dict, repo_dir: str, source: str, ref: str, meta: dict) -> None:
+        """主账号这个版本测试过、起来了 ⇒ 同一个提交装到别的账号（不再跑一遍测试）。"""
+        if result["outcome"] not in ("deployed", "unchanged"):
+            return
+        for name, path in self.siblings():
+            dep = self.sibling(name, path)
+            log(f"同一版本装到账号 {name}（{path}）")
+            got = dep.install(repo_dir, result["commit"], result["tag"], source, ref,
+                              dict(meta, trigger=f"{result['trigger']}（跟随主账号）"), tests=False)
+            result.setdefault("instances", {})[name] = got["outcome"]
+
+    def install(self, repo_dir: str, commit: str, tag: str, source: str, ref: str, meta: dict,
+                tests: bool = True) -> dict:
+        """导出 → (测试) → 切 current → 重启 → 确认；不行就切回。给副实例用（主实例走 deploy）。"""
+        name = f"{tag or 'dev'}-{commit[:7]}"
+        result = {"outcome": "failed", "name": name, "tag": tag, "commit": commit, "detail": "",
+                  "trigger": meta.get("trigger", "")}
+        previous = self.current_release()
+        if not previous:
+            result["detail"] = "运行目录还没迁移成 releases/ + current"
+            return self._finish(result, notify=True)
+        if previous == name:
+            result.update(outcome="unchanged", detail="current 已经是这个版本")
+            return self._finish(result)
+        meta = dict(meta, name=name, host=socket.gethostname(),
+                    deployed_at=datetime.datetime.fromtimestamp(self.now()).isoformat(timespec="seconds"))
+        try:
+            target = self.export(repo_dir, commit, name, meta)
+        except DeployError as exc:
+            result["detail"] = str(exc)
+            return self._finish(result, notify=True)
+        if tests:
+            ok, summary = self.run_tests(target)
+            if not ok:
+                result["detail"] = "单元测试没过：" + summary
+                self._discard(name)
+                return self._finish(result, notify=True)
+        before_pid, offset = self.service_pid(), self.log_size()
+        self.point_to(name)
+        self.restart()
+        good, why = self.verify(offset, before_pid)
+        if not good:
             self.point_to(previous)
             mark = self.log_size()
             self.restart()
@@ -494,6 +583,10 @@ def status(dep: Deployer) -> str:
         info = dep.release_info(name)
         mark = "*" if name == cur else " "
         lines.append(f" {mark} {name:24} {info.get('source', '?'):8} {info.get('deployed_at', '')} {info.get('trigger', '')}")
+    for name, path in dep.siblings():
+        sib = dep.sibling(name, path)
+        state = "running" if sib.service_running() else "not running"
+        lines.append(f"账号 {name}：current → releases/{sib.current_release() or '?'}（{state}）")
     return "\n".join(lines)
 
 

@@ -61,12 +61,61 @@ class Target:
         return f"{TOOL_LABELS.get(self.tool, self.tool)}「{name}」"
 
 
+WHY_OTHER_INSTANCE_BUSY = "另一个飞书账号正在给这个会话发消息，等它这一轮回完再发。"
+
+
+class SessionFileLocks:
+    """跨进程的「这个会话有人在发」锁（1.17.0 多账号）。
+
+    两个账号（两个桥进程）看到的是同一批会话；各自进程里的锁互相看不见 ⇒ 可能同时
+    `--resume` 同一个会话 ⇒ 分叉。这里每个会话一个 flock 文件，拿不到就说一声，不排队不等。
+    只在多账号时启用（`root` 为空 ⇒ 不加锁，单账号行为不变）。
+    """
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+
+    def acquire(self, tool: str, sid: str):
+        """→ 句柄（拿到）/ None（别人拿着）。root 为空 ⇒ 返回一个空句柄（等于不加锁）。"""
+        if not self.root:
+            return _NoLock()
+        import fcntl
+        import hashlib
+
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
+        name = hashlib.sha256(f"{tool}:{sid}".encode()).hexdigest()[:24] + ".lock"
+        handle = open(os.path.join(self.root, name), "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return _FileLock(handle)
+
+
+class _NoLock:
+    def release(self) -> None:
+        return None
+
+
+class _FileLock:
+    def __init__(self, handle) -> None:
+        self._handle = handle
+
+    def release(self) -> None:
+        try:
+            self._handle.close()  # 关掉文件描述符 = 释放 flock
+        except OSError:
+            pass
+
+
 class FleetControl:
     def __init__(self, fleet: Fleet, *, ttl: float = PENDING_TTL_SEC,
-                 now: Callable[[], float] = time.time) -> None:
+                 now: Callable[[], float] = time.time, session_locks: Optional[SessionFileLocks] = None) -> None:
         self.fleet = fleet
         self.ttl = float(ttl)
         self._now = now
+        self.session_locks = session_locks or SessionFileLocks("")
         self._lock = threading.Lock()
         self._known: dict = {}  # (tool, id) → Session（最近一次扫描）
         self._pending: dict = {}  # scope → Target
@@ -251,8 +300,18 @@ class FleetControl:
 
     # ---------- 发 / 停 ----------
 
-    def send(self, tool: str, sid: str, text: str, *, policy: Any = None, approval_dir: str = "",
-             timeout: float = 600, relay: bool = False, model: str = "", effort: str = "") -> ActionResult:
+    def send(self, tool: str, sid: str, text: str, **kw: Any) -> ActionResult:
+        """多账号时先拿跨进程的会话锁（单账号 ⇒ 空锁，直接发）。参数同 `_send`。"""
+        held = self.session_locks.acquire(tool, sid)
+        if held is None:
+            return ActionResult(False, WHY_OTHER_INSTANCE_BUSY, sid)
+        try:
+            return self._send(tool, sid, text, **kw)
+        finally:
+            held.release()
+
+    def _send(self, tool: str, sid: str, text: str, *, policy: Any = None, approval_dir: str = "",
+              timeout: float = 600, relay: bool = False, model: str = "", effort: str = "") -> ActionResult:
         """按家分派。三家的 send 都在锁里**再查一次**有没有人占着，这里不重复查。
 
         `relay=True`：走「进会话聊天」那条路（adapter 的 `relay()`）。Codex / Cursor 的
@@ -508,7 +567,7 @@ class FleetControl:
 
 
 def build_default(*, policy: Callable[[], Any], bridge_home: str, hook_settings: Any = None,
-                  jobs: Any = None, hook_path: Any = None) -> FleetControl:
+                  jobs: Any = None, hook_path: Any = None, session_lock_dir: str = "") -> FleetControl:
     """真实家目录下的三家 + 一份共用的 FleetJobs。"""
     from .claude import ClaudeAdapter
     from .codex import CodexAdapter
@@ -532,7 +591,7 @@ def build_default(*, policy: Callable[[], Any], bridge_home: str, hook_settings:
         logger.exception("opencode 接入没起来")
     if os.environ.get("CARHER_FLEET_CURSOR") == "1":
         adapters["cursor"] = CursorAdapter(jobs=jobs, mode=lambda: getattr(policy(), "mode", "readonly"))
-    return FleetControl(Fleet(adapters))
+    return FleetControl(Fleet(adapters), session_locks=SessionFileLocks(session_lock_dir))
 
 
 def _model_kw(model: str = "", effort: str = "") -> dict:

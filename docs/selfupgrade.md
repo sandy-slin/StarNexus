@@ -79,6 +79,30 @@ launchctl kickstart gui/$(id -u)/com.starnexus.selfupgrade
 
 记录在 `~/.carher-feishu-agent/upgrade/state.json`，日志在 `~/.carher-feishu-agent/logs/selfupgrade.log`。
 
+## 多账号（1.17.0）：一台机器接两个飞书应用
+
+两个应用（例如 Her remote · Flash 和 Remote-Air）都能看到、接着聊同一批会话：会话本来就是扫 `~/.claude`、`~/.codex` 得来的，不属于哪个 Bot。
+
+**只有一个账号时什么都不变**：`config.toml` 里没有 `[instance]` 这一节 ⇒ 锁、目录、部署流程和以前一字不差。
+
+| | 主账号 | 第二个账号（名字 `air`） |
+|---|---|---|
+| 运行目录 | `~/.carher-feishu-agent/` | `~/.carher-feishu-agent-air/`（`config.toml`、状态、日志、`releases/`、`current`；不放 venv，用主账号那份） |
+| `config.toml` | 加一行空的 `[instance]` | `[instance]` 下 `name = "air"`，`[feishu]` 填这个应用的 app_id / secret / 主人 open_id |
+| 单实例锁 | `~/.feishu-agent-bridge.lock`（不变） | `~/.carher-feishu-agent-air/bridge.lock` |
+| 桥自己的 Claude 配置 | `~/.claude-feishu-bridge`（不变） | `~/.claude-feishu-bridge-air` |
+| launchd | `com.carher.feishu-agent` | `com.carher.feishu-agent.air` |
+
+- 有 `[instance]` ⇒ 发消息前先拿跨进程的会话锁（`~/.starnexus-locks/sessions/`）：两个 Bot 同时往一个会话发，后到的那个直接回「另一个飞书账号正在给这个会话发消息」，不会分叉。
+- `deploy.py` / 自升级只在主账号上跑：主账号装好、起来、稳定后，**同一个提交**装到每个 `~/.carher-feishu-agent-<名字>/`（不重复跑测试），各自重启、各自确认、各自起不来各自切回。`--status` 一起列出。
+- 同一个 app_id 只能有一个进程接（飞书长连接随机投递）；第二个账号别和别的机器共用应用。
+- 第二个账号的主人 open_id 要用**它自己的**应用查（open_id 按应用分），或者让主人私聊它发配对码。
+- 会话群是各 Bot 自己建的；同一个会话在两个 Bot 下各有一个群。
+- 🔴 **飞书个人版租户的群里不显示快捷工具栏**（2026-12-01 实测，非官方文档结论）：Remote-Air（个人版 `112c2839…`）和 Flash（企业版）
+  两边 `im:chat` 都已授权、5 个按钮配置一致、群上 `toolkit_ids` 都是这 5 个，重新发版 + 重绑后，Flash 群显示、Remote-Air 群不显示。
+  私聊的 Bot 菜单个人版正常。个人版群里用 `/h` 卡上的按钮代替（停下、模型、进度都在）。
+- 个人版租户的私聊 lark-cli（企业账号）读写不了 ⇒ `live_regression.py` 只能跑企业版那个 Bot；个人版的要在手机上验。
+
 ## 坑
 
 - 本网络到 `github.com:22` 常超时：`~/.ssh/config` 里 `Host github.com` 改走 `ssh.github.com:443`。443 偶尔也会在握手阶段卡住约 90 秒，所以访问 GitHub 的 `ls-remote` / `fetch` 每次都有硬超时，失败或卡住隔 10 秒重试，最多 3 次；3 次都不行才算这一轮失败（不记坏版本，下一轮再试）。
