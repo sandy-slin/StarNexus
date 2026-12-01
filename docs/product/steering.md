@@ -170,3 +170,53 @@
 
 - <span style="color:red">`thread-follower-steer-turn` 是 Codex App 的内部协议，App 升级可能变。失败一律当「这条路不通」并退回排队，不会报错给用户。App 升级后建议跑一次真机回归的 steer 用例。</span>
 - 只发插话这一个请求，不碰启动、打断、改设置和改权限。socket 只认当前用户自己的。
+
+## 1.17.1：Codex App 更新后插话失效，改走官方守护进程
+
+### 现象
+
+林森 2026-12-01：手机给「SN·Codex·规划升级 OpenClaw 和 Hermes」群发话，有时插不进，要等上一条做完。
+
+`agent.log`：11:24:12、11:24:24、11:32:51 三次都是 `App 插话 连不上 会话=01a16e18 ConnectionRefusedError`，随后「排在后面」；第一句等满 900 秒才回，排在后面的三句全「未回」。11-30 08:32 那次插话还是成功的。
+
+### 根因
+
+- 11-30 09:50 Codex App 更新（ChatGPT.app 26.1120.50957，app-server 0.171.0-alpha）。新版去掉了各窗口之间的 ipc 转发：`~/.codex/ipc/ipc.sock` 文件还在，但没有任何进程监听（`lsof` 查不到持有者），`thread-follower-steer-turn` 在 App 代码里也搜不到了。
+- 1.9.9 的 `appsteer.py` 连上的是这个残留文件 ⇒ `ConnectionRefusedError` ⇒ 退回 `codex queue`。排队只能等这一轮做完才被取走，所以林森看到的是「要等上一条做完」。
+- 「有时候」就是以 11-30 09:50 为界：之前插得进，之后插不进。
+
+### 方案取舍
+
+| 方案 | 结论 |
+|---|---|
+| B：找回 App 的私有插话通道 | ❌ 走不通。跨窗口转发是整块删掉的，不是换了路径。App 另有的 `/tmp/codex-app-tools/*.sock` 只给 App 自己的插件用，校验对端身份，而且没有插话这个动作 |
+| C：官方 app-server 守护进程 | ✅ 采用。`codex app-server daemon` 在 `$CODEX_HOME/app-server-control/app-server-control.sock` 上提供 websocket + JSON-RPC，多个客户端连同一个守护进程，**任何一个客户端都能用 `turn/steer` 插进别人开的那一轮** |
+
+C 的实测（12-01，守护进程 0.171.0-alpha.13.2）：客户端 A 开一轮 15 次 sleep 的任务，8 秒后 StarNexus 以客户端 B 身份 `thread/turns/list` 找到 `inProgress` 那一轮，再 `turn/steer`；返回同一个 turnId，模型在**同一轮**里改口回 `STEER-OK`。探针 `docs/research/steering-probes/codex_daemon_probe.py` 打印 PASS。
+
+### 还差一步：App 要连守护进程
+
+App 默认自己起私有的 `codex app-server`（stdio），那一轮跑在它自己进程里，守护进程看不到（实测：守护进程查 App 会话只能看到历史轮次）。App 留了官方开关 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1`：设了之后 App 不再自己起，改连守护进程（版本要 ≥ 0.141.0）。
+
+- `tools/codex_daemon_mode.py enable`：常驻守护进程（`daemon bootstrap`）+ `launchctl setenv` + 登录时自动 setenv 的 LaunchAgent（`com.starnexus.codex-daemon-mode`）。
+- 开关只在 App **启动时**读，所以开完要退出再打开 Codex App 一次。脚本不替人重启 App（里面可能正有任务在跑）。
+- `tools/codex_daemon_mode.py status` 看是否生效；`disable` 回退。
+
+### 代码
+
+- `bridge/fleet/appsteer.py` 改连守护进程：websocket 握手 → `initialize` → `thread/turns/list` 找 `inProgress` → `turn/steer`。守护进程不在、没有在跑的轮次、这一轮刚结束、连接中途断开，都安静返回「这条路不通」，调用方照旧排队，话不丢。
+- `CodexAdapter.steer`：别人占着（App 或终端）都试守护进程这条路；只有这一轮真的跑在守护进程里才插得进。桥不替 App 拉守护进程（`allow_start=False`）：App 只在启动时认它，现在拉起来也接不住这一轮。
+- 门禁：`tests/test_steer_required.py`。能从飞书开会话（声明了 `start`）的工具必须同时声明 `steer`，并且 adapter 要有 `steer()` 和 `steerable()`。以后接新的 harness / coder 不支持插话，测试直接失败。
+
+### 验证
+
+1. 单测：`tests/test_steer_app.py`（假守护进程覆盖插进、挑对轮次、没有在跑的轮次、这一轮已结束、中途断开、握手被拒、残留 socket 文件、拉起失败退避）+ `tests/test_steer_required.py`。
+2. 探针：`codex_daemon_probe.py` PASS。
+3. 真机（App 重开之后）：在 App 开着的 Codex 会话群里先发一个长任务，再从手机补一句。日志要出现 `插话 插进 会话=…`，群里回「↪️ 已插进正在跑的这一轮」，而且 rollout 里这句 user 回显的 turn_id 和正在跑的那一轮相同。
+
+- <span style="color:red">App 要退出再打开一次才会连守护进程；在这之前，App 开着的会话仍然插不进，会退回排队（和现在一样）。</span>
+- <span style="color:red">守护进程模式是官方开关，但仍属实验功能。App 或 codex 升级后先跑 `codex_daemon_probe.py`；不通过就 `tools/codex_daemon_mode.py disable` 回到 App 默认模式，插话退回排队。</span>
+
+### 顺带修的：opencode 常驻服务停了插话静默失效
+
+12-01 真机回归 `steer_opencode` 失败：本机 opencode 常驻服务是 `stopped`，接着聊只好走 `--standalone`（私有服务，外面连不上），插话退回排队。`OpencodeAdapter._service_up()` 现在先 `opencode service start` 拉一次，拉起来就走常驻服务；拉不起来记时间，5 分钟内不再试。单测 `OpencodeServiceStartTest`。
