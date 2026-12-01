@@ -1027,8 +1027,9 @@ class CodexAdapter(Adapter):
         """一轮在跑时插一句话进去。两条路：
 
         - **桥自己起的那一轮** ⇒ `turn/steer`（同一个 turnId），和以前一样。
-        - **Codex App 里开着的那一轮** ⇒ 走 App 的内部通道插进它正在跑的这一轮（`appsteer.py`，
-          1.9.9）。`codex queue` 只能排到下一轮，用户明确不要那种（11-20：任务描述要边跑边修正）。
+        - **别人（App / 终端）开着的那一轮** ⇒ 走官方 app-server 守护进程的 `turn/steer`
+          插进它正在跑的这一轮（`appsteer.py`，1.17.1）。`codex queue` 只能排到下一轮，
+          用户明确不要那种（11-20：任务描述要边跑边修正）。
         都插不进 ⇒ ok=False，调用方退回排队。
         """
         tid = str(id or "").lower()
@@ -1040,14 +1041,17 @@ class CodexAdapter(Adapter):
         if live is not None and live.steer(text):
             logger.info("中途插话 写入 Codex 会话=%s 字数=%d 第%d条", tid[:8], len(text), live.steered)
             return ActionResult(True, STEER_OK, tid, delivered=True)
-        if self._owner_of(tid) == "app":
+        # 别人占着这一轮（App / 终端），走官方守护进程插进去。只有这一轮跑在守护进程里才插得进
+        # （App 要开守护进程模式，见 scripts/codex_daemon_mode.sh）；不在 ⇒ 安静退回排队。
+        # 守护进程不在跑时不替 App 拉：App 只在启动时认守护进程，现在拉起来也接不住这一轮。
+        if self._owner_of(tid) != "none":
             from . import appsteer
 
-            got = appsteer.steer(tid, text, codex_home=self.home)
+            got = appsteer.steer(tid, text, codex_home=self.home, allow_start=False)
             if got.ok:
                 return ActionResult(True, STEER_OK, tid, delivered=True)
             if got.why:
-                logger.info("中途插话 App 没插进 会话=%s 原因=%s", tid[:8], got.why[:100])
+                logger.info("中途插话 没插进 会话=%s 原因=%s", tid[:8], got.why[:100])
         return ActionResult(False, WHY_STEER_NOT_RUNNING, tid)
 
     def _owner_of(self, tid: str) -> str:
