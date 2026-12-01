@@ -105,6 +105,19 @@ def acquire_single_instance(path: str | None = None):
     return handle
 
 
+def instance_lock_path(config_path: str, instance: str) -> str | None:
+    """单实例锁放哪（1.17.0 多账号）。
+
+    `instance` 为空（只有一个账号，`config.toml` 没写 `[instance] name`）⇒ None ⇒ 调用方用老路径
+    `~/.feishu-agent-bridge.lock`，行为和以前一字不差。
+    写了 name ⇒ 锁放在这个实例自己的运行目录里：两个账号各一把锁，同一个账号仍然只能起一个进程。
+    """
+    if not instance:
+        return None
+    home = os.path.dirname(os.path.abspath(config_path)) if config_path else ""
+    return os.path.join(home or os.path.expanduser("~"), "bridge.lock")
+
+
 def default_app_home() -> str:
     """程序数据目录。Windows 放 LOCALAPPDATA，别污染用户主目录。"""
     if IS_WINDOWS:

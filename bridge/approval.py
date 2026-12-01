@@ -990,6 +990,11 @@ def _write_inside(target: str, workspaces, cwd: str) -> bool:
         root = os.path.join(home, forbidden)
         if resolved == root or resolved.startswith(root + os.sep):
             return False
+    # 1.17.0 多账号：别的实例的家（`~/.carher-feishu-agent-<名字>`、`~/.claude-feishu-bridge-<名字>`）一样不让写
+    rel = resolved[len(home) + 1:] if resolved.startswith(home + os.sep) else ""
+    top = rel.split(os.sep, 1)[0]
+    if top.startswith((".carher-feishu-agent-", ".claude-feishu-bridge-")):
+        return False
     for workspace in workspaces:
         try:
             root = os.path.realpath(os.path.expanduser(workspace))
