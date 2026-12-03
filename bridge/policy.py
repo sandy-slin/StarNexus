@@ -281,6 +281,17 @@ class Policy:
                 scoped.append(f"{tool}({workspace.rstrip('/')}/**)")
         return tuple(scoped)
 
+    def permission_mode(self, hooked: bool) -> str:
+        """`claude --permission-mode` 用哪一档（1.18.0，林森 12-01：新会话一律走 bypass）。
+
+        全授权 + 审批钩子挂上了 ⇒ `bypassPermissions`。闸门不靠 Claude Code 自己的权限层，
+        靠钩子：2026-12-01 用 2.1.333 实测，bypass 下 PreToolUse 钩子照样生效（deny 照拒、defer 照停等批），
+        红线（`never_approvable`）、目录外写弹卡、读凭据都在钩子里判，一样挡得住。
+        🔴 bypass 下 `--allowed-tools` 白名单**不再拦**（同一轮实测：只给 Read 时 Write 照样写成了），
+        所以只读 / 可改档、或钩子没挂上时**不能**用 bypass，仍是 manual（白名单就是那两档的闸门）。
+        """
+        return "bypassPermissions" if self.mode == "trusted" and hooked else "manual"
+
     def allowed_tools(self) -> tuple[str, ...]:
         # 读类工具带 workspace 作用域（见 _scoped_read_tools 的红字）
         tools = ("TodoWrite",) + self._scoped_read_tools() + READONLY_BASH

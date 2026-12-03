@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import urllib.request
 import logging
 import os
 import re
@@ -1211,6 +1212,15 @@ class Bridge:
         # 群里收到一条**没 @ 机器人**的话 ⇒ 「获取群组中所有消息」权限是真开着的（现场证明，见 GROUP_MSG_PROOF_FILE）
         if chat_type == "group" and not (getattr(message, "mentions", None) or []):
             self._mark_group_msg_proven()
+        # 1.18.0 群里多个机器人：只 @ 了别人（例如 @蛋大侠）的话不接（fleet/mentions.py）。
+        # `/at` 这条开关命令本身永远接（不然设成「只接 @ 我」之后关不回来）。
+        if chat_type == "group" and text.split()[:1] != ["/at"]:
+            verdict = self._mention_verdict(chat_id, getattr(message, "mentions", None))
+            if verdict != "take":
+                logger.info("群消息不归我 chat=%s… 原因=%s", chat_id[:10], verdict)
+                if message_id:
+                    self._seen_messages[message_id] = now
+                return
         if chat_id:
             # 回复要用真实 chat_id（见 `_chat_for` 的红字）。
             # 用 getattr 建表：这段在消息入口上，缺属性不该让整条消息丢掉。
@@ -2722,6 +2732,10 @@ class Bridge:
 
         command = text.split()[0].lower()
         stripped = text.strip()
+
+        if command == "/at" and str(scope).startswith("group:"):
+            self._handle_at_command(chat_id, text)
+            return True
 
         # 会话总控。放在换目录之前：`/sessions` 不该被任何别的分支吃掉。
         if command in FLEET_COMMANDS or stripped in FLEET_WORDS:
@@ -6623,6 +6637,65 @@ class Bridge:
         if ok:
             self._group_msg_proven_cache = True
         return ok
+
+    # ---------- 群里多个机器人：@ 谁谁处理（1.18.0，fleet/mentions.py）----------
+
+    def _bot_open_id(self) -> str:
+        """自己这个机器人的 open_id（`/bot/v3/info`）。读成一次就缓存；读不到 ⇒ ""（不按 @ 过滤）。"""
+        got = getattr(self, "_self_open_id", None)
+        if got:
+            return got
+        try:
+            from . import botmenu as bm
+
+            token = bm.tenant_token(self.settings.app_id, self.settings.app_secret)
+            req = urllib.request.Request("https://open.feishu.cn/open-apis/bot/v3/info",
+                                         headers={"Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                got = str(((json.load(resp) or {}).get("bot") or {}).get("open_id") or "")
+        except Exception:  # noqa: BLE001
+            logger.info("读不出机器人自己的 open_id，群里先不按 @ 过滤", exc_info=True)
+            got = ""
+        if got:
+            self._self_open_id = got
+        return got
+
+    def _mention_only(self):
+        store = getattr(self, "_mention_only_store", None)
+        if store is None:
+            from .fleet.mentions import STATE_NAME, MentionOnly
+
+            home = os.path.dirname(self.settings.config_path or "") or os.path.expanduser("~/.carher-feishu-agent")
+            store = self._mention_only_store = MentionOnly(os.path.join(home, STATE_NAME))
+        return store
+
+    def _mention_verdict(self, chat_id: str, mentions) -> str:
+        from .fleet.mentions import TAKE, decide
+
+        try:
+            ids = mentions or []
+            only = self._mention_only().on(chat_id)
+            if not ids and not only:
+                return TAKE  # 最常见的情况：没 @ 谁、群也没设 ⇒ 不用去读自己的 id
+            return decide(ids, self._bot_open_id(), only_when_mentioned=only)
+        except Exception:  # noqa: BLE001 —— 判不出就照旧接，别把主人的话扔了
+            logger.info("判 @ 出错，照旧接", exc_info=True)
+            return TAKE
+
+    def _handle_at_command(self, chat_id: str, text: str) -> None:
+        """`/at`：看现在的设置；`/at on`：这个群只接 @ 我的；`/at off`：没 @ 谁的也接（默认）。"""
+        arg = (text.split()[1:2] or [""])[0].lower()
+        store = self._mention_only()
+        if arg in ("on", "off"):
+            if not store.set(chat_id, arg == "on"):
+                self._say_later(chat_id, "没设成（落盘失败），再试一次。")
+                return
+        on = store.on(chat_id)
+        self._say_later(chat_id, (
+            "这个群现在：**只接 @ 我的话**。没 @ 谁的我不接；@ 别的机器人的也不接。\n发 `/at off` 改回默认。"
+            if on else
+            "这个群现在：**默认**。没 @ 谁的话我接；只 @ 了别的机器人（比如另一个助手）的我不接；@ 我的照接。\n"
+            "群里主要是别的机器人在干活？发 `/at on`，之后只有 @ 我的话我才接。"))
 
     def _mark_group_msg_proven(self) -> None:
         """记下「真收到过不 @ 的群消息」。只记一次；写不下去也不影响这条消息（它在消息入口上，3 秒纪律）。"""

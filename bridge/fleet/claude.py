@@ -1331,8 +1331,9 @@ class ClaudeAdapter(Adapter):
             argv += ["--effort", effort]
         argv += [
             "--output-format", "json",
-            # manual = 没批准的工具直接拒，不挂在那儿等人（和 runner.py 同一档）
-            "--permission-mode", "manual",
+            # 全授权 + 钩子挂上 ⇒ bypassPermissions（1.18.0，闸门在钩子里）；其余 manual =
+            # 没批准的工具直接拒，不挂在那儿等人（和 runner.py 同一档）。见 Policy.permission_mode
+            "--permission-mode", _permission_mode(policy, bool(hook)),
             # 不加载 user / local：用户的 allow 规则、defaultMode、hooks 都不进来
             # 🔴 **一个来源都不加载**（空串），不是 "project"。
             # 2026-11-04 安全审查：project 级 settings 的 allow 规则也会叠加在 Policy 上，
@@ -1669,6 +1670,15 @@ def _send_result(sid: str, result: Any) -> ActionResult:
 
 
 _CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _permission_mode(policy: Any, hooked: bool) -> str:
+    """policy 没这个方法（老替身 / 测试里的 SimpleNamespace）⇒ manual，和以前一样。"""
+    method = getattr(policy, "permission_mode", None)
+    try:
+        return method(hooked) if callable(method) else "manual"
+    except Exception:  # noqa: BLE001
+        return "manual"
 
 
 def _model_problem(model: str = "", effort: str = "") -> str:
