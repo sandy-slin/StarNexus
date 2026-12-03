@@ -231,12 +231,15 @@ class ClaudeRunner:
         resume: str | None,
         workspace: str = "",
         policy: Policy | None = None,
+        hooked: bool | None = None,
     ) -> list[str]:
         # 每轮用**传进来的那份** policy。用户能在聊天里切档位/换模型
         # （见 prefs.py），而 self.policy 是进程启动时那份。
         # 不接受"中途去读最新值"：一轮里的闸门必须是同一份，
         # 否则"这次操作按哪一档判的"事后说不清。
         policy = policy or self.policy
+        if hooked is None:
+            hooked = bool(getattr(self, "_turn_hooked", False))
         argv = [
             "claude",
             "-p",
@@ -251,16 +254,18 @@ class ClaudeRunner:
             "--verbose",  # stream-json 需要它才给逐事件输出
             "--model",
             policy.model,
-            # manual = 没批准的工具直接拒，不会挂在那儿等人。
-            # 刻意不用 bypassPermissions（那正是调研里那个项目的问题所在）。
             # 告诉 agent 它在哪、谁在看 —— 不说的话它会当成在终端里干活。
             # 实测过的后果：用户问"这个项目的测试怎么跑"，agent 去 `npm install`
             # 装了依赖、还新建了一个测试文件（它以为要"让测试能跑起来"）。
             # 那一轮弹了 21 张审批卡片。
             "--append-system-prompt",
             _context_for(workspace or policy.default_workspace, policy),
+            # 1.18.0：全授权 + 这一轮有审批目录（钩子在桥自己的 settings.json 里，靠
+            # CARHER_APPROVAL_DIR 找批准目录；没它钩子只会回 ask，bypass 下等于放行）⇒ bypassPermissions。
+            # 其余 manual = 没批准的工具直接拒，不会挂在那儿等人。只读 / 可改档的闸门是白名单，
+            # bypass 下白名单不拦（2026-12-01 实测），所以那两档绝不用 bypass。见 Policy.permission_mode
             "--permission-mode",
-            "manual",
+            policy.permission_mode(hooked) if hasattr(policy, "permission_mode") else "manual",
         ]
         for tool in policy.allowed_tools():
             argv += ["--allowed-tools", tool]
@@ -298,6 +303,8 @@ class ClaudeRunner:
         """
         started = time.monotonic()
         effective = policy or self.policy
+        # 有审批目录 = 这一轮钩子找得到批准目录 ⇒ 全授权才能走 bypass（_build_argv 读它）
+        self._turn_hooked = bool(approval_dir)
         argv = _stream_argv(self._build_argv(prompt, resume, workspace, effective))
 
         env = dict(os.environ)
