@@ -136,6 +136,10 @@ class RosterTest(unittest.TestCase):
         # E2E-4 实测过的坑：不写清楚，会话会去写自己的记忆目录（工作区外）然后卡在审批上
         self.assertIn("不要", qa.split("## 记忆")[1][:200])
         self.assertIn("记忆文件", qa)
+        # 第 4 波周报官实测：heredoc 写文件会被当命令审查、/tmp 在工作区外 ⇒ 规定用 Write 写到草稿目录
+        self.assertIn("Write 工具", qa)
+        self.assertIn(roles.DRAFTS_DIR, qa)
+        self.assertIn("不要用 shell 的 heredoc", qa)
         self.assertIn("不要以林森的身份", qa)
         self.assertIn("remote_control、her", qa)
         self.assertNotIn("禁止部署", r.brief(r.get("release")))

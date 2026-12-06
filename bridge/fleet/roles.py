@@ -33,6 +33,8 @@ ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 
 # 允许岗位直接发消息的地方（其余一律写成草稿交给董事长）
 SEND_OK = "CEO 群、本子任务所在的群、「个人任务管理」群、名字以 SN· 开头的会话群"
+# 岗位写草稿的地方：在全授权工作区（家目录）内、不在任何仓库里（不会把 worktree 弄脏）
+DRAFTS_DIR = "~/work/AI_native/ceo-drafts"
 
 
 @dataclass(frozen=True)
@@ -262,6 +264,13 @@ class Roster:
                      "其他对外内容写成草稿放在交付里。")
         if role.projects:
             rules.append("- 只在这些项目里工作：" + "、".join(role.projects) + "。")
+        # 🔴 2026-12-06 第 4 波真机：周报官用 `cat <<EOF > /tmp/x.md` 写草稿，正文里有「git push」几个字，
+        # 审批钩子按命令审查整段 heredoc ⇒ 判成要推代码、弹审批卡，子任务卡死；改用 Write 写 /tmp 又因为
+        # /tmp 在工作区外被拦。审批闸门不放松（放松 heredoc 审查会让 `bash <<EOF … git push` 绕过），
+        # 改成在这里规定写文件的方式。
+        rules.append(f"- 写文件（草稿、报告、临时数据）一律用 Write 工具，写在 {DRAFTS_DIR}/ 下或项目目录里；"
+                     "不要用 shell 的 heredoc（cat <<EOF）或 echo 重定向写文件，也不要写到 /tmp："
+                     "前者会把文件内容当命令审查，后者在工作区外，都会停下来等审批。")
         rules.append("- 交付最后必须有一段「## 证据」：提交 SHA、测试命令和结果、截图路径或文档链接，至少一项。"
                      "没有证据的交付会被退回。")
         # 🔴 2026-12-06 E2E-4 实测：只说「记一条记忆」，会话会去写自己的 Claude Code 记忆目录
