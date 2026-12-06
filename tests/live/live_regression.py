@@ -441,12 +441,14 @@ def case_progress(dm: str) -> tuple:
 
 
 def case_ns_one_line(dm: str) -> tuple:
-    """FC-20：/ns codex 名字 路径 luna high 第一句 ⇒ 不等下一句，直接开群、模型 luna / 高。"""
+    """FC-20：/ns codex 名字 路径 sol high 第一句 ⇒ 不等下一句，直接开群、模型 sol / 高。"""
     name = "lr-oneline-" + time.strftime("%H%M%S")
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
     before = set(binds())
-    if not send(dm, f"/ns codex {name} {path} luna high 回归测试，只回复 LR-ONE-OK"):
+    # 🔴 2026-12-06：上游模型列表里已经没有 gpt-6-luna（服务会照实提醒并用默认），这条用例测的是
+    # 「一句话开法带上模型和强度」，所以换成列表里还在的 sol。
+    if not send(dm, f"/ns codex {name} {path} sol high 回归测试，只回复 LR-ONE-OK"):
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
     if not chat:
@@ -456,8 +458,8 @@ def case_ns_one_line(dm: str) -> tuple:
         return False, f"群名不对：{gname}"
     if not wait_bot(chat, "LR-ONE-OK", timeout=240):
         return False, "群里没等到 LR-ONE-OK"
-    if not any("gpt-6-luna" in t and "高" in t for t in bot_texts(chat)):
-        return False, "状态卡没写 gpt-6-luna / 高"
+    if not any("gpt-6-sol" in t and "高" in t for t in bot_texts(chat)):
+        return False, "状态卡没写 gpt-6-sol / 高"
     return True, gname
 
 

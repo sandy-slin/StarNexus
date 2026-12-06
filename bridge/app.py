@@ -5774,9 +5774,18 @@ class Bridge(CeoUIMixin):
         if perms is not None:
             perms.mark_feishu(tool, result.session_id)
         mp = getattr(self, "model_prefs", None)
+        model_warn = ""
         if mp is not None and (armed.get("model") or armed.get("effort")):
-            mp.set_session(tool, result.session_id, model=armed.get("model") or None,
-                           effort=armed.get("effort") or None)
+            saved = mp.set_session(tool, result.session_id, model=armed.get("model") or None,
+                                   effort=armed.get("effort") or None)
+            # 🔴 2026-12-06 真机（FC-20 / ns_one_line）：`/ns codex … luna high`，上游模型列表里已经没有
+            # gpt-6-luna ⇒ set_session 校验不过、悄悄返回 False，会话实际用了默认的 gpt-6-astra，
+            # 用户以为是 luna。改成照实说一句，让他知道实际用的是哪个。
+            if not saved and armed.get("model"):
+                eff = mp.effective(tool, result.session_id)
+                model_warn = (f"⚠️ 你指定的模型 {armed['model']} 这台电脑上的 {tool} 现在列表里没有，"
+                              f"这次用的是默认的 {eff.model or '工具默认'}。要换就点状态卡上的「🧠 模型」。")
+                logger.warning("新建会话 指定模型不在列表里 tool=%s model=%s", tool, armed["model"])
         if not hasattr(self, "_new_session_cwd"):
             self._new_session_cwd = {}
         self._new_session_cwd[result.session_id] = cwd
@@ -5802,6 +5811,8 @@ class Bridge(CeoUIMixin):
             out["bound"] = group_bound
         target_scope = group_bound.scope if group_bound is not None else scope
         target_chat_id = group_bound.chat_id if group_bound is not None else chat_id
+        if model_warn:
+            self._say(target_chat_id, model_warn)
         target = control.set_pending(target_scope, tool, result.session_id)
         self._sync_talk_marker(target_scope)
         from .fleet.cards import TALKING_PREFIX, TALKING_SUFFIX
