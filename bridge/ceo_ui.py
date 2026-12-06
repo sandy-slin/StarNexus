@@ -272,12 +272,15 @@ class CeoUIMixin:
             if not task:
                 return reply("error", "先写要 CEO 做什么",
                              ceocards.build_task_card(draft, self._redact, "先在上面写要 CEO 做什么。"), "空任务")
-            idx = int(click["proj"][1:]) if click["proj"] else 0
-            if not 0 <= idx < len(draft.projects):
-                idx = 0
-            picked = draft.projects[idx] if draft.projects else None  # (路径, 短名)
+            # 2.0.2：卡上只有一句话。老卡（还挂在聊天里的）带了项目 / 预算下拉就照用。
+            picked = None  # (路径, 短名)
+            if click["proj"]:
+                idx = int(click["proj"][1:])
+                picked = draft.projects[idx] if 0 <= idx < len(draft.projects) else None
+            if picked is None:
+                picked = ceocards.infer_project(task, draft.projects)
             project = picked[1] if picked else ""
-            budget = click["budget"] or ceocards.DEFAULT_BUDGET
+            budget = click["budget"] or ceocards.infer_budget(task)
             draft.started = True
             self._ceo_drafts().finish(draft)
             goal = f"{task}\n（项目：{project}）" if project else task

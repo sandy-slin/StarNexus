@@ -146,6 +146,25 @@ class RoleCeoTest(unittest.TestCase):
         self.assertIn("不能按该岗位派活", self.texts())
         self.assertIn("只能在 missing 干活", self.texts())
 
+    def test_role_tool_and_model_win_over_ceo(self):
+        """Q6：按岗位派活时，CEO 给的工具 / 模型和岗位定义不一致 ⇒ 用岗位的，分工消息写明。"""
+        control = EvidControl()
+        brain = FakeBrain({"summary": "s", "subtasks": [
+            {"title": "测", "role": "qa", "tool": "codex", "model": "gpt-6-sol", "brief": "跑测试"}]}, [self.finish()])
+        o = self.orch(brain, control)
+        _, mid = o.start("oc", "跑回归")
+        sub = o.store.missions[mid]["subtasks"][0]
+        self.assertEqual((sub["tool"], sub["model"]), ("claude", "claude-sonnet-5-5"))
+        self.assertEqual(control.starts[0][0], "claude")
+        self.assertIn("按岗位定义用 Claude", self.texts())
+
+    def test_generic_subtask_still_uses_ceo_choice(self):
+        o = self.orch(FakeBrain({"summary": "s", "subtasks": [
+            {"title": "x", "tool": "codex", "model": "gpt-6-sol", "brief": "x"}]}, [self.finish()]), EvidControl())
+        _, mid = o.start("oc", "做")
+        sub = o.store.missions[mid]["subtasks"][0]
+        self.assertEqual((sub["tool"], sub["model"], sub["role_name"]), ("codex", "gpt-6-sol", ceo.GENERIC))
+
     def test_off_duty_substituted(self):
         brain = FakeBrain({"summary": "s", "subtasks": [
             {"title": "需求", "role": "pm", "brief": "写需求"},

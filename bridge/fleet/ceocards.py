@@ -161,21 +161,22 @@ def _plain(text: Any) -> str:
 # ---------- 下任务卡 ----------
 
 def build_task_card(draft: Draft, escape: Callable[[str], str] = lambda s: s, warn: str = "") -> dict:
-    proj_opts = [(_clip(label, 30), f"p{i}") for i, (_path, label) in enumerate(draft.projects)]
+    """2.0.2（主人 12-06 问「为什么一个新任务要填这些」⇒ 按推荐简化）：卡上只有一句话。
+    项目、预算从这句话里推断（`infer_project` / `infer_budget`），推断不出就用默认。"""
     elements: list = []
     if warn:
         elements.append(_md(f"⚠️ {escape(warn)}"))
     form_elems = [
         {"tag": "input", "name": TASK_INPUT, "width": "fill", "max_length": MAX_TASK_CHARS,
          "input_type": "multiline_text", "rows": 3,
-         "placeholder": {"tag": "plain_text", "content": "要 CEO 做什么（一句话就行，越具体越好）"}},
-        _row(_select(PROJ_SELECT, "项目", proj_opts, "p0" if proj_opts else ""),
-             _select(BUDGET_SELECT, "预算", list(BUDGETS), DEFAULT_BUDGET)),
+         "placeholder": {"tag": "plain_text", "content": "要 CEO 做什么（一句话就行）"}},
         _row(_button("▶ 交给 CEO", "go", draft.nonce, "primary", submit=True)),
     ]
     elements.append({"tag": "form", "name": FORM_NAME, "elements": form_elems})
-    elements.append(_md("CEO 会建一个任务群，把活派给专职岗位（幕僚长、测试验收官、发布官…），"
-                        "只在要你拍板时 @你，做完交一张带证据的交付卡。", small=True))
+    names = "、".join(_clip(label, 20) for _path, label in draft.projects[:4])
+    elements.append(_md("话里提到项目名就在那个项目里做（最近的项目：" + escape(names or "无") + "）；"
+                        "说「快」「简单」就少拆，「深入」「全面」就多拆。CEO 会建任务群派给专职岗位，"
+                        "只在要你拍板时 @你。", small=True))
     elements.append(_row(_button("✖️ 不下了", "cancel", draft.nonce)))
     return _card("🧭 交给 CEO", "indigo", elements)
 
@@ -306,6 +307,35 @@ def subtask_title(goal: str, n: int, role: str = "") -> str:
     # 群名有长度上限（chatbind 会截断）⇒ 号和岗位放前面，任务短名放最后，被截也只截任务名
     base = re.sub(r"[\s·]+", "", str(goal or "").split("\n")[0])[:10] or "任务"
     return "·".join([f"CEO{n}"] + ([role] if role else []) + [base])
+
+
+def infer_project(task: str, projects: list) -> Optional[tuple]:
+    """话里提到了哪个项目（按目录最后一级名字找）→ 那个 (路径, 短名)；没提到或提到好几个 ⇒ None（交给 CEO 选）。"""
+    text = str(task or "").lower()
+    hits = []
+    for path, label in projects:
+        base = str(label or path).rstrip("/").rsplit("/", 1)[-1].lower()
+        if len(base) >= 3 and base in text:
+            hits.append((path, label))
+    # 长名字优先（remote_control 和 remote 都中了 ⇒ 只算 remote_control）
+    hits.sort(key=lambda p: -len(str(p[1])))
+    if hits and all(str(h[1]).rstrip("/").rsplit("/", 1)[-1].lower() in
+                    str(hits[0][1]).rstrip("/").rsplit("/", 1)[-1].lower() for h in hits):
+        return hits[0]
+    return None
+
+
+_FAST_WORDS = ("快", "简单", "马上", "就行", "顺手", "fast", "quick")
+_DEEP_WORDS = ("深入", "全面", "系统", "仔细", "彻底", "deep", "thorough")
+
+
+def infer_budget(task: str) -> str:
+    text = str(task or "").lower()
+    if any(w in text for w in _DEEP_WORDS):
+        return "deep"
+    if any(w in text for w in _FAST_WORDS):
+        return "fast"
+    return DEFAULT_BUDGET
 
 
 def dumps(card: dict) -> str:

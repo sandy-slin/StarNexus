@@ -82,7 +82,21 @@ class TaskCardTest(unittest.TestCase):
         self.assertNotIn("/w/rc", raw)
         self.assertIn("remote_control", raw)
         names = {n.get("name") for n in _walk(card)}
-        self.assertTrue({ceocards.TASK_INPUT, ceocards.PROJ_SELECT, ceocards.BUDGET_SELECT} <= names)
+        # 2.0.2：只有一句话，没有项目 / 预算下拉
+        self.assertIn(ceocards.TASK_INPUT, names)
+        self.assertNotIn(ceocards.PROJ_SELECT, names)
+        self.assertNotIn(ceocards.BUDGET_SELECT, names)
+        self.assertEqual([n for n in _walk(card) if n.get("tag") == "select_static"], [])
+
+    def test_infer_project_and_budget(self):
+        projects = [("/w/rc", "~/work/remote_control"), ("/w/her", "~/work/her"), ("/w/rcw", "~/work/remote_control-wt")]
+        self.assertEqual(ceocards.infer_project("在 remote_control 里跑单测", projects), ("/w/rc", "~/work/remote_control"))
+        self.assertEqual(ceocards.infer_project("给 her 写周报", projects), ("/w/her", "~/work/her"))
+        self.assertIsNone(ceocards.infer_project("整理一下本周待办", projects))
+        self.assertIsNone(ceocards.infer_project("her 和 remote_control 都看一下", projects))  # 提到两个 ⇒ 交给 CEO
+        self.assertEqual(ceocards.infer_budget("快速看一眼"), "fast")
+        self.assertEqual(ceocards.infer_budget("系统梳理一遍"), "deep")
+        self.assertEqual(ceocards.infer_budget("跑一遍单测"), ceocards.DEFAULT_BUDGET)
 
     def test_input_max_length_within_feishu_limit(self):
         """真机 230099 / 11310：任何输入框 max_length > 1000，飞书拒整张卡。"""
