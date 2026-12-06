@@ -129,6 +129,22 @@ class RoleCeoTest(unittest.TestCase):
         self.assertEqual(o.store.missions[mid]["subtasks"][0]["project"], "~/work/remote_control")
         self.assertEqual(control.starts[0][1], "/w/rc")
 
+    def test_project_whitelist_without_available_project_does_not_widen_scope(self):
+        """没有白名单项目时，不能退回到 CEO 选中的越权项目。"""
+        with open(os.path.join(self.defs, "qa.md"), "w", encoding="utf-8") as fh:
+            fh.write(ROLE.format(id="qa", name="测试验收官", line="研发", on="true",
+                                 tool="claude", model="claude-sonnet-5-5", projects="[missing]", can="[test]"))
+        control = EvidControl()
+        brain = FakeBrain({"summary": "s", "subtasks": [
+            {"title": "测", "role": "qa", "project": 0, "brief": "跑测试"}]}, [self.finish()])
+        o = self.orch(brain, control)
+
+        _, mid = o.start("oc", "跑回归")
+
+        self.assertEqual(o.store.missions[mid]["state"], "failed")
+        self.assertEqual(control.starts, [])
+        self.assertIn("没有可用项目", self.texts())
+
     def test_off_duty_substituted(self):
         brain = FakeBrain({"summary": "s", "subtasks": [
             {"title": "需求", "role": "pm", "brief": "写需求"},

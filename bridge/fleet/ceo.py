@@ -704,6 +704,14 @@ class Orchestrator:
                 allowed = [p for p in projects if _base(p[0]) in role.projects]
                 if allowed:
                     name, path = allowed[0]
+                else:
+                    # 岗位白名单只能收窄范围；没有可用项目时不能继续使用 CEO 选中的项目。
+                    with self.store.lock:
+                        m["state"] = "failed"
+                        self._event(m, f"{role.name} 没有可用项目")
+                        self.store.save()
+                    self.say(chat, f"❌ {role.name} 没有可用项目，不能按该岗位派活。请在任务中选择允许的项目。")
+                    return False
             brief = str(raw.get("brief") or raw.get("title") or "").strip()
             if not brief:
                 continue
