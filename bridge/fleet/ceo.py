@@ -30,6 +30,8 @@ import time
 import uuid
 from typing import Any, Callable, Optional
 
+from . import evidence
+
 logger = logging.getLogger("feishu-bridge.ceo")
 
 MAX_SUBTASKS = 4
@@ -45,6 +47,14 @@ LABELS = {"claude": "Claude", "codex": "Codex"}
 ACTIVE = ("planning", "running", "waiting_human")
 FINAL = ("done", "failed", "cancelled")
 
+# 预算（chairman-prd CH-13）：子任务上限、复核轮数。没传预算 = 原型行为（deep）。
+BUDGETS = {"fast": (2, 1), "balanced": (3, 2), "deep": (MAX_SUBTASKS, MAX_ROUNDS)}
+BUDGET_ALIASES = {"快": "fast", "均衡": "balanced", "深入": "deep", "fast": "fast", "balanced": "balanced",
+                  "deep": "deep"}
+GENERIC = "通用"
+EVIDENCE_FOLLOWUP = ("你的交付里没有可复核的证据。请补一段「## 证据」：提交 SHA、测试命令和结果、截图路径或文档链接，"
+                     "至少一项；做不到就写清楚为什么做不到。不要重做已经完成的工作。")
+
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
@@ -59,6 +69,7 @@ PLAN_SCHEMA = {
                     "model": {"type": "string"},
                     "project": {"type": "integer"},
                     "brief": {"type": "string"},
+                    "role": {"type": "string"},
                 },
                 "required": ["title", "tool", "brief"],
             },
@@ -164,28 +175,45 @@ class ClaudeBrain:
         return out
 
 
-def plan_prompt(goal: str, projects: list, human: list) -> str:
+def plan_prompt(goal: str, projects: list, human: list, roles: list = (), cap: int = MAX_SUBTASKS) -> str:
     lines = [ROLE, "", "## 总任务", goal, "", "## 可用项目（project 填序号）"]
     for i, (name, _path) in enumerate(projects):
         lines.append(f"{i}. {name}")
+    if roles:
+        lines += ["", "## 在岗的专职岗位（role 填 id）"]
+        for r in roles:
+            lines.append(f"- {r.id}：{r.name}（{r.line}线，默认 {LABELS.get(r.tool, r.tool)}"
+                         f"{' ' + r.model if r.model else ''}）{r.duty}")
+        lines.append("每个子任务必须交给一个最合适的岗位；没有合适的岗位才把 role 留空（通用会话）。"
+                     "写代码和评审不要交给同一个岗位。")
     if human:
         lines += ["", "## 董事长补充"] + [f"- {h}" for h in human]
-    lines += ["", f"把总任务拆成 1~{MAX_SUBTASKS} 个可以并行的子任务。简单任务就 1~2 个，不要为拆而拆。"
-              "每个子任务给：title（短名）、tool、model、project（序号）、brief（发给那个会话的完整指令，"
-              "说明目标、范围、交付物，并要求它最后用几句话总结结果）。summary 用两三句话向董事长说明分工。"]
+    lines += ["", f"把总任务拆成 1~{cap} 个可以并行的子任务。简单任务就 1~2 个，不要为拆而拆。"
+              "每个子任务给：title（短名）、" + ("role、" if roles else "") + "tool、model、project（序号）、"
+              "brief（发给那个会话的完整指令，说明目标、范围、交付物，并要求它最后用几句话总结结果）。"
+              "summary 用两三句话向董事长说明分工。"]
     return "\n".join(lines)
 
 
 def review_prompt(mission: dict) -> str:
+    # 预算的轮数上限；旧任务 / 没传预算 = MAX_ROUNDS（和原型一字不差）
+    limit = int(mission.get("rounds_cap") or MAX_ROUNDS)
     lines = [ROLE, "", "## 总任务", mission["goal"], "",
-             f"## 现在是第 {mission['round']} 轮复核（最多追加 {MAX_ROUNDS} 轮指令）", "", "## 各子任务"]
+             f"## 现在是第 {mission['round']} 轮复核（最多追加 {limit} 轮指令）", "", "## 各子任务"]
+    gated = any("evidence" in s for s in mission["subtasks"])
     for sub in mission["subtasks"]:
-        lines.append(f"### 子任务 {sub['n']}：{sub['title']}（{LABELS.get(sub['tool'], sub['tool'])}"
-                     f"{' ' + sub['model'] if sub.get('model') else ''}，状态 {sub['state']}）")
+        role = f"岗位 {sub['role_name']}，" if sub.get("role_name") else ""
+        ev = ""
+        if "evidence" in sub:
+            ev = "，证据：有" if sub.get("evidence") else "，证据：缺"
+        lines.append(f"### 子任务 {sub['n']}：{sub['title']}（{role}{LABELS.get(sub['tool'], sub['tool'])}"
+                     f"{' ' + sub['model'] if sub.get('model') else ''}，状态 {sub['state']}{ev}）")
         lines.append(_clip(sub.get("result") or "（没有结果）", RESULT_CHARS))
     if mission.get("human"):
         lines += ["", "## 董事长说过的话（按时间）"] + [f"- {h}" for h in mission["human"]]
-    last = mission["round"] >= MAX_ROUNDS
+    if gated:
+        lines += ["", "交付门禁：证据缺的子任务不算做完。交付报告里每个子任务写一行结果和它的证据。"]
+    last = mission["round"] >= limit
     lines += ["", "决定下一步：",
               "- continue：还没达到总任务目标，在 followups 里给某些子任务（n 是子任务编号）追加指令；",
               "- ask_human：需要董事长拍板或补充信息，question 写清楚要他决定什么、有哪些选项、你的建议；",
@@ -255,7 +283,10 @@ class Orchestrator:
                  approval_dir: Callable[[str, str], str] = lambda tool, key: "",
                  timeout: Callable[[], float] = lambda: 600.0,
                  spawn: Optional[Callable[[Callable], Any]] = None,
-                 now: Callable[[], float] = time.time) -> None:
+                 now: Callable[[], float] = time.time,
+                 roster: Any = None) -> None:
+        self.roster = roster  # 岗位注册表（roles.Roster）；None 或没人在岗 ⇒ 原型行为
+        self._roster_warned: set = set()
         self.store = store
         self.brain = brain
         self.control = control
@@ -283,10 +314,19 @@ class Orchestrator:
             return gone
 
     # --- 入口 ---
-    def start(self, chat_id: str, goal: str) -> tuple:
+    def duty_roles(self) -> list:
+        try:
+            return list(self.roster.on_duty()) if self.roster is not None else []
+        except Exception:  # noqa: BLE001 —— 注册表坏了就当没有，退回原型
+            logger.warning("岗位注册表读不了，按通用会话派活", exc_info=True)
+            return []
+
+    def start(self, chat_id: str, goal: str, budget: str = "") -> tuple:
         goal = str(goal or "").strip()
         if not goal:
             return False, "要给 CEO 的任务是空的。发「/ceo 任务内容」。"
+        budget = BUDGET_ALIASES.get(str(budget or "").strip(), "deep")
+        cap, rounds = BUDGETS[budget]
         with self.store.lock:
             busy = self.store.active(chat_id)
             if busy is not None:
@@ -294,8 +334,9 @@ class Orchestrator:
             mid = uuid.uuid4().hex[:8]
             self.store.missions[mid] = {
                 "id": mid, "chat_id": chat_id, "goal": goal, "state": "planning", "round": 0,
-                "limit": MAX_ROUNDS, "subtasks": [], "human": [], "question": "", "report": "",
+                "limit": rounds, "subtasks": [], "human": [], "question": "", "report": "",
                 "events": [], "created_at": self.now(), "updated_at": self.now(),
+                "budget": budget, "cap": cap, "rounds_cap": rounds,
             }
             if chat_id not in self.store.chats:
                 self.store.chats[chat_id] = {"name": "", "at": self.now()}
@@ -408,8 +449,13 @@ class Orchestrator:
 
     @staticmethod
     def _who(sub: dict) -> str:
-        return LABELS.get(sub["tool"], sub["tool"]) + (f" {sub['model']}" if sub.get("model") else "") + \
+        who = LABELS.get(sub["tool"], sub["tool"]) + (f" {sub['model']}" if sub.get("model") else "") + \
             (f" · {sub['project']}" if sub.get("project") else "")
+        if sub.get("role_name"):
+            who = f"{sub['role_name']} · {who}"
+        if sub.get("state") == "done" and "evidence" in sub and not sub.get("evidence"):
+            who += " · ⚠️ 无证据"
+        return who
 
     def _event(self, m: dict, what: str) -> None:
         m["updated_at"] = self.now()
@@ -468,6 +514,20 @@ class Orchestrator:
                 decision = "continue" if review.get("followups") else "finish"
             if decision == "continue" and m["round"] >= m["limit"]:
                 decision = "finish" if not review.get("question") else "ask_human"
+            if decision == "finish" and m["round"] < m["limit"]:
+                lacking = [s for s in m["subtasks"] if s.get("state") == "done" and "evidence" in s
+                           and not s.get("evidence") and not s.get("evidence_asked")]
+                if lacking:
+                    with self.store.lock:
+                        for s in lacking:
+                            s["evidence_asked"] = True
+                            s["next"] = EVIDENCE_FOLLOWUP
+                            s["state"] = "pending"
+                        self._event(m, f"第 {m['round']} 轮：{len(lacking)} 个子任务补证据")
+                        self.store.save()
+                    self.say(chat, f"🧭 **CEO 第 {m['round']} 轮复核**\n{summary}\n"
+                                   f"{'、'.join(str(s['n']) for s in lacking)} 号的交付没有证据，先让它补上再交付。")
+                    continue
             if decision == "ask_human":
                 question = _clip(review.get("question") or summary or "需要你拍板下一步怎么做。", 1500)
                 with self.store.lock:
@@ -529,8 +589,13 @@ class Orchestrator:
             self.say(chat, "❌ 没有手机能用的项目目录，CEO 没法派活。")
             return False
         self.say(chat, f"🧭 CEO 收到任务，正在拆分：{short(m['goal'], 60)}")
+        duty = self.duty_roles()
+        cap = int(m.get("cap") or MAX_SUBTASKS)
+        if self.roster is not None and not duty and chat not in self._roster_warned:
+            self._roster_warned.add(chat)
+            self.say(chat, "ℹ️ 专职岗位没加载上，这次按通用会话派活。")
         try:
-            plan = self.brain.ask(plan_prompt(m["goal"], projects, m["human"]), PLAN_SCHEMA)
+            plan = self.brain.ask(plan_prompt(m["goal"], projects, m["human"], duty, cap), PLAN_SCHEMA)
         except BrainError as exc:
             with self.store.lock:
                 m["state"] = "failed"
@@ -539,20 +604,48 @@ class Orchestrator:
             self.say(chat, f"❌ CEO 没拆成：{exc}")
             return False
         subs = []
-        for i, raw in enumerate((plan.get("subtasks") or [])[:MAX_SUBTASKS], 1):
-            tool = raw.get("tool") if raw.get("tool") in TOOLS else "claude"
+        notes = []
+        for i, raw in enumerate((plan.get("subtasks") or [])[:cap], 1):
+            role = None
+            want = str(raw.get("role") or "").strip()
+            if duty and want:
+                role = self.roster.substitute(want)
+                if role is None or role.id != want:
+                    asked = self.roster.get(want)
+                    asked_name = asked.name if asked is not None else want
+                    notes.append(f"{i} 号想派给「{asked_name}」（未上岗），改派"
+                                 f"「{role.name if role else GENERIC}」")
+            tool = raw.get("tool") if raw.get("tool") in TOOLS else ""
+            if role is not None and role.tool in TOOLS and (not tool or not raw.get("model")):
+                tool = tool or role.tool
+            tool = tool or "claude"
+            model = clean_model(tool, raw.get("model"))
+            if not model and role is not None and role.tool == tool:
+                model = clean_model(tool, role.model)
             try:
                 idx = int(raw.get("project", 0))
             except (TypeError, ValueError):
                 idx = 0
             name, path = projects[idx] if 0 <= idx < len(projects) else projects[0]
+            if role is not None and role.projects and name not in role.projects:
+                allowed = [p for p in projects if p[0] in role.projects]
+                if allowed:
+                    name, path = allowed[0]
             brief = str(raw.get("brief") or raw.get("title") or "").strip()
             if not brief:
                 continue
-            subs.append({"n": i, "title": short(raw.get("title") or brief, 30), "tool": tool,
-                         "model": clean_model(tool, raw.get("model")), "project": name, "cwd": path,
-                         "brief": brief, "next": brief, "state": "pending", "session_id": "",
-                         "result": "", "turns": 0})
+            sub = {"n": i, "title": short(raw.get("title") or brief, 30), "tool": tool,
+                   "model": model, "project": name, "cwd": path,
+                   "brief": brief, "next": brief, "state": "pending", "session_id": "",
+                   "result": "", "turns": 0}
+            if duty:
+                sub["role"] = role.id if role is not None else ""
+                sub["role_name"] = role.name if role is not None else GENERIC
+            subs.append(sub)
+        if duty:
+            note = self._separate_review(subs)
+            if note:
+                notes.append(note)
         if not subs:
             with self.store.lock:
                 m["state"] = "failed"
@@ -567,8 +660,27 @@ class Orchestrator:
         lines = [f"🧭 **CEO 分工**（{len(subs)} 个子任务）", _clip(plan.get("summary"), 800)]
         for sub in subs:
             lines.append(f"{sub['n']}. {sub['title']} → {self._who(sub)}")
+        if notes:
+            lines.append("调整：" + "；".join(notes))
         self.say(chat, "\n".join(line for line in lines if line))
         return True
+
+    def _separate_review(self, subs: list) -> str:
+        """写审分离（CH-12）：同一任务里写代码的和评审的不能是同一个模型。撞了 ⇒ 评审换到另一个工具的默认模型。"""
+        coders = [s for s in subs if s.get("role") and "code" in getattr(self.roster.get(s["role"]), "can", ())]
+        reviews = [s for s in subs if s.get("role") == "reviewer"]
+        if not coders or not reviews:
+            return ""
+        taken = {(s["tool"], s.get("model") or "") for s in coders}
+        moved = []
+        for r in reviews:
+            if (r["tool"], r.get("model") or "") not in taken:
+                continue
+            other = "codex" if r["tool"] == "claude" else "claude"
+            r["tool"] = other
+            r["model"] = CODEX_MODELS[0] if other == "codex" else CLAUDE_MODELS[1]
+            moved.append(str(r["n"]))
+        return f"评审 {'、'.join(moved)} 号换成 {self._who(reviews[0]).split(' · ')[0]}，和写代码的错开" if moved else ""
 
     def _dispatch(self, m: dict, subs: list) -> None:
         threads = []
@@ -587,9 +699,15 @@ class Orchestrator:
 
     def _one(self, m: dict, sub: dict) -> None:
         instr = sub.get("next") or sub["brief"]
+        role = self.roster.get(sub["role"]) if self.roster is not None and sub.get("role") else None
         if sub["turns"] == 0:
             instr = (f"【CEO 派给你的子任务 {sub['n']}：{sub['title']}】\n总任务：{m['goal']}\n\n{instr}\n\n"
                      "做完后用几句话总结：做了什么、结果、还有什么问题。")
+            if role is not None:
+                try:
+                    instr = self.roster.brief(role) + "\n\n" + instr
+                except Exception:  # noqa: BLE001
+                    logger.warning("岗位说明生成失败 role=%s", sub.get("role"), exc_info=True)
         policy = self.policy()
         timeout = float(self.timeout() or 600)
 
@@ -620,9 +738,17 @@ class Orchestrator:
             if res is not None and getattr(res, "ok", False):
                 sub["state"] = "done"
                 sub["result"] = _clip(res.text, RESULT_CHARS)
+                if "role" in sub:
+                    # 证据门禁（CH-30）：补证据那一轮只要补上了就算有；之前有过也算
+                    sub["evidence"] = bool(sub.get("evidence")) or evidence.has_evidence(res.text)
             else:
                 sub["state"] = "failed"
                 sub["result"] = "没做成：" + _clip(err or getattr(res, "text", "") or "没有回复", 600)
+        if role is not None and res is not None and getattr(res, "ok", False):
+            lines = evidence.memory_lines(res.text)
+            if lines and self.roster.remember(role.id, lines):
+                with self.store.lock:
+                    self._event(m, f"{role.name} 记下 {len(lines)} 条经验")
         if self._alive(m["id"]):
             self.say(m["chat_id"], f"{self._icon(sub)} 子任务 {sub['n']}「{sub['title']}」（{self._who(sub)}）"
                                    f"{'回来了' if sub['state'] == 'done' else '没做成'}：\n{_clip(sub['result'], 600)}")

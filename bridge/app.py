@@ -5062,6 +5062,21 @@ class Bridge:
         def approval_dir(tool: str, key: str) -> str:
             return self._fleet_approval_dir(tool, key, self.policy) if tool in ("claude", "codex") else ""
 
+        # 专职岗位（docs/product/chairman-prd.md）：定义随代码在 bridge/roles/，记忆在运行目录 roles/。
+        # 加载不上 ⇒ roster 为空，CEO 照原型方式派活。
+        roster = None
+        try:
+            from .fleet.roles import load_default
+
+            roster, problems = load_default(os.path.join(home, "roles"))
+            for name, why in problems:
+                logger.warning("岗位没加载：%s（%s）", name, why)
+            logger.info("岗位：共 %d 个，在岗 %s", len(roster.all()),
+                        "、".join(r.name for r in roster.on_duty()) or "无")
+        except Exception:  # noqa: BLE001
+            logger.exception("岗位注册表没起来，CEO 按通用会话派活")
+            roster = None
+
         return Orchestrator(
             MissionStore(os.path.join(home, "ceo_missions.json")),
             ClaudeBrain(env=brain_env, settings=brain_settings),
@@ -5071,6 +5086,7 @@ class Bridge:
             projects=projects,
             approval_dir=approval_dir,
             timeout=lambda: float(getattr(self.policy, "turn_timeout_sec", 600) or 600),
+            roster=roster,
         )
 
     async def _handle_ceo_command(self, scope: str, chat_id: str, text: str) -> None:
