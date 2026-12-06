@@ -4039,6 +4039,13 @@ class Bridge(CeoUIMixin):
         # 原来只有一句「下一句还会发给 X」，用户看完回复往上翻找不到自己在跟谁说。
         from .fleet.cards import TALKING_PREFIX, TALKING_SUFFIX
 
+        # CH-32：这是一个停在审批上的 CEO 子任务批准后续跑的那一轮 ⇒ 把结果交回 CEO，任务接着走
+        ceo = getattr(self, "ceo", None)
+        if ceo is not None:
+            try:
+                await asyncio.to_thread(ceo.approved, target.tool, target.id, bool(result.ok), result.text or "")
+            except Exception:  # noqa: BLE001
+                logger.exception("CEO 子任务批准后结果交回失败")
         outcome = ("回复" if result.ok else "已送达未回完" if result.delivered else "没送达")
         logger.info(
             "对话模式 结果=%s tool=%s 会话=%s 回复字数=%d 耗时=%.1fs 退出=%s 切走=%s",

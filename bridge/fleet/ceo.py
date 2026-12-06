@@ -52,6 +52,9 @@ BUDGETS = {"fast": (2, 1), "balanced": (3, 2), "deep": (MAX_SUBTASKS, MAX_ROUNDS
 BUDGET_ALIASES = {"快": "fast", "均衡": "balanced", "深入": "deep", "fast": "fast", "balanced": "balanced",
                   "deep": "deep"}
 GENERIC = "通用"
+# 子任务停在审批钩子上时 adapter 回的那句话的结尾（bridge/fleet/claude.py WHY_SEND_DEFERRED）。
+# 不 import claude.py：ceo.py 要能单独跑测试，不拖进整个 adapter。test_ceo_approval 盯着两份一致。
+WHY_DEFERRED = "它停在一步需要你批准的操作上，还没执行；点审批卡上的同意或拒绝。"
 EVIDENCE_FOLLOWUP = ("你的交付里没有可复核的证据。请补一段「## 证据」：提交 SHA、测试命令和结果、截图路径或文档链接，"
                      "至少一项；做不到就写清楚为什么做不到。不要重做已经完成的工作。")
 
@@ -173,6 +176,20 @@ class ClaudeBrain:
         if not isinstance(out, dict):
             raise BrainError("CEO 大脑没按格式回答")
         return out
+
+
+def accept_lines(goal: str, limit: int = 6) -> list:
+    """CH-11 / A1：验收句。先用董事长原话按句切（不改大脑 schema）；看板卡、交付卡、状态里显示。"""
+    text = re.sub(r"【[^】]*】", "", str(goal or ""))
+    parts = re.split(r"[。！？!?\n；;]+", text)
+    out = []
+    for p in parts:
+        p = re.sub(r"^\s*(\d+[.、)]|[-*•])\s*", "", p).strip()
+        if len(p) >= 4 and p not in out:
+            out.append(_clip(p, 80))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def plan_prompt(goal: str, projects: list, human: list, roles: list = (), cap: int = MAX_SUBTASKS) -> str:
@@ -340,6 +357,7 @@ class Orchestrator:
                 "limit": rounds, "subtasks": [], "human": [], "question": "", "report": "",
                 "events": [], "created_at": self.now(), "updated_at": self.now(),
                 "budget": budget, "cap": cap, "rounds_cap": rounds,
+                "accept": accept_lines(goal),
             }
             if chat_id not in self.store.chats:
                 self.store.chats[chat_id] = {"name": "", "at": self.now()}
@@ -360,6 +378,13 @@ class Orchestrator:
             m = self.store.active(chat_id)
             if m is None:
                 pass
+            elif m["state"] == "waiting_human" and any(
+                    x.get("state") == "waiting_approval" for x in m["subtasks"]):
+                # 卡在审批上：这句话不是「拍板」，记下来，提醒去点审批卡
+                m["human"].append(text)
+                self.store.save()
+                self.say(chat_id, "📝 记下了。现在在等你批准子任务的操作：到它的群里点审批卡，批完 CEO 接着做。")
+                return True
             elif m["state"] == "waiting_human":
                 m["human"].append(text)
                 m["question"] = ""
@@ -412,6 +437,10 @@ class Orchestrator:
             for sub in m["subtasks"]:
                 if sub.get("state") == "running":
                     sub["state"] = "done" if sub.get("result") else "pending"
+                elif sub.get("state") == "waiting_approval":
+                    # 重启后审批卡的等待记录（app 内存里的 _fleet_awaiting）没了 ⇒ 让它重新提一次要求
+                    sub["state"] = "pending"
+                    sub["next"] = "刚才停在一步要批准的操作上、服务重启了。重新做那一步（会再出审批卡）。"
             self._event(m, "继续")
             self.store.save()
             mid = m["id"]
@@ -429,6 +458,10 @@ class Orchestrator:
                     n += 1
             if n:
                 self.store.save()
+            stale = [m for m in self.store.missions.values() if m.get("state") == "interrupted"]
+        # CH-40 / B1：置顶看板卡还显示「执行中」⇒ 原地改成「被重启打断」+「继续」按钮
+        for m in stale:
+            self._board(m)
         return n
 
     def _interrupted(self, chat_id: str) -> Optional[dict]:
@@ -446,6 +479,8 @@ class Orchestrator:
                  f" · 第 {m['round']} 轮"]
         for sub in m["subtasks"]:
             lines.append(f"{self._icon(sub)} {sub['n']}. {sub['title']}（{self._who(sub)}）")
+        if m.get("accept"):
+            lines.append("验收：" + "；".join(m["accept"][:4]))
         if m["state"] == "waiting_human" and m.get("question"):
             lines.append(f"🙋 在等你：{m['question']}")
         return "\n".join(lines)
@@ -453,7 +488,8 @@ class Orchestrator:
     # --- 内部 ---
     @staticmethod
     def _icon(sub: dict) -> str:
-        return {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌"}.get(sub.get("state"), "•")
+        return {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌",
+                "waiting_approval": "🔒"}.get(sub.get("state"), "•")
 
     @staticmethod
     def _who(sub: dict) -> str:
@@ -504,6 +540,41 @@ class Orchestrator:
         if verdict == "accept":
             return True, "✅ 已通过，任务关闭。"
         return True, "↩️ 已退回。在群里说一句要改什么，CEO 接着做。"
+
+    def _waiting_sub(self, tool: str, sid: str) -> tuple:
+        """哪个进行中的任务里、哪个子任务在等这个会话的审批 → (任务, 子任务) 或 (None, None)。"""
+        for m in self.store.missions.values():
+            if m.get("state") not in ACTIVE:
+                continue
+            for sub in m.get("subtasks") or []:
+                if (sub.get("tool"), sub.get("session_id")) == (tool, sid) and sub.get("state") == "waiting_approval":
+                    return m, sub
+        return None, None
+
+    def approved(self, tool: str, sid: str, ok: bool, text: str) -> bool:
+        """子任务会话批准后续跑回来了（app 在审批续跑那条路上调）。不是 CEO 子任务 ⇒ False。"""
+        with self.store.lock:
+            m, sub = self._waiting_sub(tool, sid)
+            if sub is None:
+                return False
+            if str(text or "").endswith(WHY_DEFERRED):
+                return True  # 又停在下一步审批上：卡已经发了，继续等
+            sub["state"] = "done" if ok else "failed"
+            sub["result"] = _clip(text, RESULT_CHARS) if ok else "没做成：" + _clip(text, 600)
+            if ok and "role" in sub:
+                sub["evidence"] = bool(sub.get("evidence")) or evidence.has_evidence(text)
+            self._event(m, f"{sub['n']} 号批准后做完")
+            resume = ""
+            still = any(x.get("state") == "waiting_approval" for x in m["subtasks"])
+            if not still and m.get("state") == "waiting_human":
+                m["state"] = "running"
+                m["question"] = ""
+                resume = m["id"]
+            self.store.save()
+        self._board(m)
+        if resume:
+            self.spawn(lambda: self._safe_run(resume))
+        return True
 
     def reopen(self, chat_id: str, text: str) -> bool:
         """退回之后，董事长在群里说的下一句：同一个任务开新一轮（CHA-12）。"""
@@ -562,6 +633,17 @@ class Orchestrator:
                 self._dispatch(m, pending)
                 if not self._alive(mid):
                     return
+            # CH-32：有子任务停在审批上 ⇒ 这时复核没意义（它那一步还没做）。任务挂起等批准，
+            # 董事长在子任务群点了审批卡、那个会话续跑完，app 调 `approved()` 接着往下走。
+            blocked = [s for s in m["subtasks"] if s["state"] == "waiting_approval"]
+            if blocked:
+                with self.store.lock:
+                    m["state"] = "waiting_human"
+                    m["question"] = "、".join(f"{s['n']} 号" for s in blocked) + "停在要你批准的操作上：到它的群里点审批卡，批完 CEO 接着做。"
+                    self._event(m, "等审批")
+                    self.store.save()
+                self._board(m)
+                return
             m["round"] += 1
             try:
                 review = self.brain.ask(review_prompt(m), REVIEW_SCHEMA)
@@ -580,7 +662,9 @@ class Orchestrator:
                 decision = "continue" if review.get("followups") else "finish"
             if decision == "continue" and m["round"] >= m["limit"]:
                 decision = "finish" if not review.get("question") else "ask_human"
-            if decision == "finish" and m["round"] < m["limit"]:
+            # 补证据那一轮不受预算轮数限制（主人 12-06 第 1 波拍板项 2 的推荐：只为补证据多走一轮）；
+            # 每个子任务最多补一次（evidence_asked），不会无限循环。
+            if decision == "finish":
                 lacking = [s for s in m["subtasks"] if s.get("state") == "done" and "evidence" in s
                            and not s.get("evidence") and not s.get("evidence_asked")]
                 if lacking:
@@ -704,6 +788,11 @@ class Orchestrator:
                 allowed = [p for p in projects if _base(p[0]) in role.projects]
                 if allowed:
                     name, path = allowed[0]
+                else:
+                    # B2：岗位白名单和可用项目没有交集 ⇒ 不能让它在白名单外干活，退成通用会话并写明
+                    notes.append(f"{i} 号「{role.name}」只能在 {'、'.join(role.projects)} 干活，"
+                                 f"这次项目是 {name}，改用{GENERIC}会话")
+                    role = None
             brief = str(raw.get("brief") or raw.get("title") or "").strip()
             if not brief:
                 continue
@@ -801,8 +890,9 @@ class Orchestrator:
                                         approval_dir=self.approval_dir(sub["tool"], sub["session_id"]),
                                         timeout=timeout, relay=True)
             else:
+                sub["approval_key"] = f"ceo-{m['id']}-{sub['n']}"
                 res = self.control.start(sub["tool"], sub["cwd"], instr, policy=policy,
-                                         approval_dir=self.approval_dir(sub["tool"], f"ceo-{m['id']}-{sub['n']}"),
+                                         approval_dir=self.approval_dir(sub["tool"], sub["approval_key"]),
                                          timeout=timeout, model=sub.get("model", ""), on_pid=on_pid)
         except Exception as exc:  # noqa: BLE001
             res = None
@@ -816,7 +906,12 @@ class Orchestrator:
             first_sid = not sub.get("session_id") and res is not None and getattr(res, "session_id", "")
             if res is not None and getattr(res, "session_id", ""):
                 sub["session_id"] = res.session_id
-            if res is not None and getattr(res, "ok", False):
+            waiting = res is not None and str(getattr(res, "text", "") or "").endswith(WHY_DEFERRED)
+            if waiting:
+                # CH-32：停在审批钩子上 ⇒ 不是「没做成」，是在等董事长点审批卡（卡由 ui.approval 发到子任务群）
+                sub["state"] = "waiting_approval"
+                sub["result"] = _clip(res.text, 600)
+            elif res is not None and getattr(res, "ok", False):
                 sub["state"] = "done"
                 sub["result"] = _clip(res.text, RESULT_CHARS)
                 if "role" in sub:
@@ -833,6 +928,13 @@ class Orchestrator:
         if first_sid:
             # 子任务会话第一次有了编号 ⇒ 给它建会话群（C1），结果贴进群里
             self._ui("subtask_started", m, sub)
+        if sub.get("state") == "waiting_approval":
+            with self.store.lock:
+                self._bother(m, "approvals")
+                self._event(m, f"{sub['n']} 号等审批")
+            if not self._ui("approval", m, sub):
+                self.say(m["chat_id"], f"🔒 {sub['n']} 号「{sub['title']}」停在一步要你批准的操作上，"
+                                       "到电脑上处理，或在它的群里重新说一次要求。")
         if self._alive(m["id"]):
             self._board(m)
             if self.ui is not None:

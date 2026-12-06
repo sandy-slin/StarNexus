@@ -215,14 +215,17 @@ class RoleCeoTest(unittest.TestCase):
         self.assertFalse(m["subtasks"][0]["evidence"])
         self.assertIn("⚠️ 无证据", self.texts())
 
-    def test_no_evidence_followup_at_round_limit(self):
-        control = EvidControl(with_evidence=False)
+    def test_evidence_followup_even_on_fast_budget(self):
+        """第 1 波拍板项 2（推荐）：快预算只有 1 轮，补证据那一轮照样走，每个子任务一次。"""
+        control = EvidControl(with_evidence=False, fix_on_followup=True)
         brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "brief": "跑测试"}]},
-                          [self.finish()])
+                          [self.finish(), self.finish()])
         o = self.orch(brain, control)
-        _, mid = o.start("oc", "跑回归", budget="fast")  # 只有 1 轮
-        self.assertEqual(control.sends, [])
-        self.assertEqual(o.store.missions[mid]["state"], "done")
+        _, mid = o.start("oc", "跑回归", budget="fast")
+        self.assertEqual(len(control.sends), 1)
+        m = o.store.missions[mid]
+        self.assertEqual(m["state"], "done")
+        self.assertTrue(m["subtasks"][0]["evidence"])
 
     def test_memory_written_from_delivery(self):
         control = EvidControl(memory="\n\n## 记忆\n- 回归前先 fetch main")
@@ -278,6 +281,29 @@ class RoleCeoTest(unittest.TestCase):
         self.assertIn("接着做", o.resume("oc"))
         self.assertEqual(o.store.missions["m1"]["state"], "done")
         self.assertIn("最多追加 3 轮", brain.prompts[0])
+
+    def test_accept_lines_stored_and_shown(self):
+        """CH-11 / A1：验收句从董事长原话切出来存下，状态里看得到。"""
+        brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "brief": "跑测试"}]},
+                          [self.finish()])
+        o = self.orch(brain, EvidControl())
+        _, mid = o.start("oc", "【第 1 波】跑全量单测。报告失败条数；不要改代码")
+        self.assertEqual(o.store.missions[mid]["accept"], ["跑全量单测", "报告失败条数", "不要改代码"])
+        self.assertIn("验收：跑全量单测", o.status_text("oc"))
+        self.assertEqual(ceo.accept_lines(""), [])
+
+    def test_whitelist_no_overlap_falls_back_to_generic(self):
+        """B2：白名单和可用项目没有交集 ⇒ 退成通用会话，不在白名单外干活。"""
+        brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "project": 0, "brief": "x"}]},
+                          [self.finish()])
+        store = ceo.MissionStore(os.path.join(self.dir, "w.json"))
+        o = ceo.Orchestrator(store, brain, EvidControl(), lambda c, t: self.said.append((c, t)),
+                             policy=lambda: SimpleNamespace(mode="trusted"),
+                             projects=lambda: [("~/work/her", "/w/her")], spawn=lambda fn: fn(), roster=self.roster())
+        _, mid = o.start("oc", "跑回归")
+        sub = o.store.missions[mid]["subtasks"][0]
+        self.assertEqual((sub["role"], sub["role_name"]), ("", ceo.GENERIC))
+        self.assertIn("只能在 remote_control 干活", self.texts())
 
     def test_status_shows_role(self):
         brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "brief": "跑测试"}]},

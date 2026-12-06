@@ -38,8 +38,8 @@ STATE_NAMES = {"planning": "拆分中", "running": "执行中", "waiting_human":
                "failed": "失败", "cancelled": "已叫停", "interrupted": "被重启打断"}
 STATE_TEMPLATE = {"planning": "wathet", "running": "blue", "waiting_human": "orange", "done": "green",
                   "failed": "red", "cancelled": "grey", "interrupted": "yellow"}
-SUB_ICON = {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌"}
-SUB_NAMES = {"pending": "排队", "running": "在跑", "done": "完成", "failed": "失败"}
+SUB_ICON = {"pending": "⏳", "running": "🔄", "done": "✅", "failed": "❌", "waiting_approval": "🔒"}
+SUB_NAMES = {"pending": "排队", "running": "在跑", "done": "完成", "failed": "失败", "waiting_approval": "等你审批"}
 
 
 def value(op: str, n: str) -> dict:
@@ -199,8 +199,17 @@ def build_cancelled_card() -> dict:
 
 # ---------- 看板卡 ----------
 
+def _first_line(text: Any) -> str:
+    """结果的第一句有内容的话（跳过标题、表格、分隔线），给交付卡一行用。"""
+    for ln in str(text or "").splitlines():
+        s = _plain(ln).strip(" -|—:：")
+        if len(s) >= 4 and not set(s) <= set("-|: "):
+            return _clip(s, ROW_RESULT_CHARS)
+    return ""
+
+
 def _sub_row(sub: dict, escape: Callable[[str], str]) -> str:
-    who = sub.get("role_name") or ""
+    who = sub.get("role_name") or "通用"  # CH-41
     tool = {"claude": "Claude", "codex": "Codex", "opencode": "opencode"}.get(sub.get("tool"), sub.get("tool", ""))
     model = f" {sub['model']}" if sub.get("model") else ""
     head = f"{SUB_ICON.get(sub.get('state'), '•')} **{sub['n']}. {escape(_clip(sub.get('title'), 30))}**"
@@ -220,6 +229,8 @@ def build_board_card(m: dict, escape: Callable[[str], str] = lambda s: s,
     head = [f"**任务**：{escape(_clip(m.get('goal'), 120))}",
             f"**状态**：{STATE_NAMES.get(state, state)} · 第 {m.get('round', 0)} 轮"
             + (f" · 预算 {dict(BUDGETS).get(m.get('budget'), '').split('（')[0]}" if m.get("budget") else "")]
+    if m.get("accept"):
+        head.append("**验收**：" + escape("；".join(_clip(x, 40) for x in m["accept"][:3])))
     elements = [_md("\n".join(head))]
     if not subs:
         elements.append(_md("CEO 正在拆分任务……" if state == "planning" else "还没有子任务。", small=True))
@@ -255,12 +266,16 @@ def build_delivery_card(m: dict, escape: Callable[[str], str] = lambda s: s, dec
     title = escape(_clip(m.get("goal"), 18))
     report = _clip(_plain(m.get("report")), 900)
     elements = [_md(f"**结论**\n{escape(report or '（CEO 没写结论）')}")]
+    if m.get("accept"):
+        elements.append(_md("**验收句**\n" + "\n".join(f"- {escape(_clip(x, 80))}" for x in m["accept"][:6])))
     rows = []
     for sub in m.get("subtasks") or []:
         ev = evidence.extract(sub.get("result", ""))
         proof = (ev["items"] or ev["auto"] or [""])[0]
-        who = f"（{sub['role_name']}）" if sub.get("role_name") else ""
-        tail = f"\n　证据：{escape(_clip(_plain(proof), 80))}" if proof else (
+        who = f"（{sub.get('role_name') or '通用'}）"  # CH-41：旧任务没有岗位字段 ⇒ 通用
+        brief = _first_line(sub.get("result", ""))
+        tail = f"\n　结果：{escape(brief)}" if brief else ""  # B5：每个子任务一行结果
+        tail += f"\n　证据：{escape(_clip(_plain(proof), 80))}" if proof else (
             "\n　⚠️ 无证据" if "evidence" in sub else "")
         rows.append(f"{SUB_ICON.get(sub.get('state'), '•')} {sub['n']}. {escape(_clip(sub.get('title'), 30))}{who}{tail}")
     if rows:

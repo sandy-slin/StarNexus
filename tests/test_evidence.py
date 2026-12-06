@@ -14,7 +14,17 @@ class EvidenceTest(unittest.TestCase):
         self.assertTrue(evidence.has_evidence(text))
 
     def test_bold_heading(self):
-        self.assertTrue(evidence.has_evidence("总结\n**证据**\n- 提交见 abc1234def"))
+        self.assertTrue(evidence.has_evidence("总结\n**证据**\n- 提交 abc1234def"))
+        self.assertTrue(evidence.has_evidence("总结\n**证据**\n- 改了 bridge/fleet/ceo.py:583"))
+
+    def test_loose_items_no_longer_count(self):
+        """第 1 波需求官 / 架构师实测：单独的 OK、「2 通过」、a.png、有数字就算 ⇒ 门禁形同虚设。"""
+        for text in ("全部 OK", "## 证据\n- 2 通过", "## 证据\n- 截了 a.png", "## 证据\n- 跑了 3 次",
+                     "## 证据\n- 看过了，第 2 版"):
+            self.assertFalse(evidence.has_evidence(text), text)
+        self.assertTrue(evidence.has_evidence("## 证据\n- 跑了 `python -m unittest`"))
+        self.assertTrue(evidence.has_evidence("截图 ~/shots/ceo-01.png"))
+        self.assertTrue(evidence.has_evidence("12 条用例全部通过"))
 
     def test_test_output_without_section(self):
         self.assertTrue(evidence.has_evidence("跑完了：\nRan 64 tests in 3.2s\n\nOK"))

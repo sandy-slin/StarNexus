@@ -149,6 +149,35 @@ class CeoUI:
         except Exception:  # noqa: BLE001
             return False
 
+    def approval(self, m: dict, sub: dict) -> bool:
+        """CH-32：子任务停在审批钩子上 ⇒ 审批卡出在子任务群（没群就出在 CEO 群），CEO 群提一句并 @。
+
+        复用阶段一 `_fleet_ask_approval`：同一套待批目录、令牌、点同意后续跑（续跑结果经
+        `_maybe_send_to_fleet` 交回 `Orchestrator.approved`）。新会话第一轮的批准目录按 CEO 给的
+        key（`ceo-<任务>-<n>`）分 ⇒ 第一次传那个 scope，`_fleet_ask_approval` 自己挪到会话目录。
+        """
+        bridge = self.bridge
+        ask = getattr(bridge, "_fleet_ask_approval", None)
+        if ask is None or not sub.get("session_id"):
+            return False
+        chat = sub.get("group") or m["chat_id"]
+        scope = f"group:{chat}"
+        key = sub.get("approval_key") if sub.get("turns", 0) <= 1 and sub.get("approval_key") else sub["session_id"]
+        try:
+            sent = ask(scope, chat, sub["tool"], sub["session_id"], f"fleet:{sub['tool']}:{key}")
+        except Exception:  # noqa: BLE001
+            logger.exception("CEO 子任务出审批卡失败")
+            return False
+        if not sent:
+            return False
+        if chat != m["chat_id"]:
+            try:
+                bridge._say(m["chat_id"], f"🔒 {sub['n']} 号「{sub['title']}」要你批准 {sent} 步操作，"
+                                          "审批卡在它的群里（看板卡上点「进群」）。批完 CEO 接着做。")
+            except Exception:  # noqa: BLE001
+                logger.debug("CEO 群提示审批失败", exc_info=True)
+        return True
+
     def ask(self, m: dict, summary: str, question: str) -> bool:
         """问董事长：文字 + @（决策卡是 2.1），返回 False 让 Orchestrator 照旧发文字。"""
         return False

@@ -150,6 +150,17 @@ class DeliveryCardTest(unittest.TestCase):
         self.assertIn({"act": "ceo", "op": "accept", "n": "abc123"}, callbacks(card))
         self.assertIn({"act": "ceo", "op": "reject", "n": "abc123"}, callbacks(card))
 
+    def test_rows_have_result_and_legacy_generic(self):
+        """B5：交付卡每行有结果摘要；CH-41：没有岗位字段的旧任务显示「通用」。"""
+        m = {"id": "m", "goal": "g", "state": "done", "report": "r", "accept": ["跑全量单测"], "subtasks": [
+            {"n": 1, "title": "旧", "tool": "claude", "state": "done", "result": "# 标题\n|---|\n回归 25 条全过"}]}
+        t = text(ceocards.build_delivery_card(m))
+        self.assertIn("回归 25 条全过", t)
+        self.assertIn("（通用）", t)
+        self.assertIn("跑全量单测", t)
+        self.assertIn("通用", text(ceocards.build_board_card(dict(m, state="running"))))
+        self.assertIn("跑全量单测", text(ceocards.build_board_card(dict(m, state="running"))))
+
     def test_decided(self):
         m = dict(MISSION, state="done", report="r")
         self.assertEqual(callbacks(ceocards.build_delivery_card(m, decided="accept")), [])
