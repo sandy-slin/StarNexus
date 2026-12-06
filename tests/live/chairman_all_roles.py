@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 
 from tests.live.live_regression import (  # noqa: E402
-    HOME, WORK, _ceo_group, bot_texts, lark, send, wait_bot,
+    HOME, WORK, _ceo_group, send,
 )
 
 REPO = "/Users/LinSen/work/remote_control-wt/ceo-cards"
@@ -109,49 +109,86 @@ def group_for(name: str) -> tuple:
     return _ceo_group("", f"SN·回归·全岗位·{name}·{time.strftime('%H%M%S')}")
 
 
-def run_wave(wave: dict, carry: str) -> dict:
+def mission_of(chat: str) -> dict:
+    """服务端的任务记录（ceo_missions.json）里这个群最新的任务。"""
+    try:
+        with open(os.path.join(HOME, "ceo_missions.json"), encoding="utf-8") as fh:
+            rows = [m for m in json.load(fh).get("missions") or [] if m.get("chat_id") == chat]
+    except (OSError, ValueError):
+        return {}
+    return max(rows, key=lambda m: m.get("created_at", 0)) if rows else {}
+
+
+def wait_mission(chat: str, timeout: float) -> dict:
+    """🔴 2026-12-06 实测：原来等群消息里出现「交付」二字，分工消息里岗位说明就有这两个字 ⇒
+    55 秒误判第 1 波通过，第 2 波在第 1 波还在跑时就开了。改成看服务端任务状态。"""
+    end = time.time() + timeout
+    m = {}
+    while time.time() < end:
+        m = mission_of(chat)
+        if m.get("state") in ("done", "failed", "cancelled", "waiting_human", "interrupted"):
+            return m
+        time.sleep(20)
+    return m
+
+
+def summarize(m: dict) -> str:
+    out = [f"任务状态 {m.get('state')}，第 {m.get('round')} 轮"]
+    for sub in m.get("subtasks") or []:
+        ev = "有证据" if sub.get("evidence") else "无证据"
+        out.append(f"- {sub['n']} {sub.get('role_name', '')} {sub.get('state')} {ev}："
+                   + " ".join(str(sub.get("result", "")).split())[:300])
+    if m.get("report"):
+        out.append("CEO 结论：" + " ".join(str(m["report"]).split())[:800])
+    if m.get("question"):
+        out.append("CEO 在问：" + " ".join(str(m["question"]).split())[:400])
+    return "\n".join(out)
+
+
+def run_wave(wave: dict, carry: str, chat: str = "") -> dict:
     out = {"key": wave["key"], "name": wave["name"], "roles": wave["roles"], "ok": False,
-           "chat": "", "note": "", "plan": "", "report": "", "seconds": 0}
+           "chat": chat, "note": "", "plan": "", "report": "", "seconds": 0}
     t0 = time.time()
-    chat, why = group_for(wave["name"])
     if not chat:
-        out["note"] = why
-        return out
-    out["chat"] = chat
-    goal = wave["goal"] + (f"\n\n【上一波的结论，供参考】\n{carry[:1500]}" if carry else "")
-    if not send(chat, "/ceo " + goal):
-        out["note"] = "发 /ceo 任务失败"
-        return out
-    if not wait_bot(chat, "CEO 分工", timeout=420):
-        out["note"] = "7 分钟内没等到 CEO 分工：" + " | ".join(t[:80] for t in bot_texts(chat, 5))
-        return out
-    out["plan"] = "\n".join(t for t in bot_texts(chat, 10) if "CEO 分工" in t)[:1200]
-    # 每个子任务都是真会话，一波最多等 50 分钟
-    got = wait_bot(chat, "交付", timeout=3000) or wait_bot(chat, "需要你拍板", timeout=1)
-    texts = bot_texts(chat, 40)
-    out["report"] = "\n".join(t for t in texts if "交付" in t or "需要你拍板" in t)[:3000]
-    missing = [r for r in wave["roles"] if not any(r in t for t in texts)]
-    out["missing"] = missing
+        chat, why = group_for(wave["name"])
+        if not chat:
+            out["note"] = why
+            return out
+        out["chat"] = chat
+        goal = wave["goal"] + (f"\n\n【上一波的结论，供参考】\n{carry[:1500]}" if carry else "")
+        if not send(chat, "/ceo " + goal):
+            out["note"] = "发 /ceo 任务失败"
+            return out
+    m = wait_mission(chat, timeout=4200)
     out["seconds"] = round(time.time() - t0)
-    if not got:
-        out["note"] = "50 分钟内既没交付也没问人"
-        return out
-    if missing:
-        out["note"] = "这些岗位没出现在群里：" + "、".join(missing)
-        return out
-    out["ok"] = True
-    out["note"] = "交付" if "交付" in got else "问董事长"
+    out["report"] = summarize(m)
+    out["plan"] = "\n".join(f"{s['n']}. {s.get('title')} → {s.get('role_name')}" for s in m.get("subtasks") or [])
+    names = [s.get("role_name") for s in m.get("subtasks") or []]
+    missing = [r for r in wave["roles"] if r not in names]
+    done = [s for s in m.get("subtasks") or [] if s.get("state") == "done"]
+    out["missing"] = missing
+    if m.get("state") not in ("done", "waiting_human"):
+        out["note"] = f"任务没结束：{m.get('state') or '找不到任务'}"
+    elif missing:
+        out["note"] = "这些岗位没被派到：" + "、".join(missing)
+    elif len(done) < len(m.get("subtasks") or []):
+        out["note"] = f"{len(m['subtasks']) - len(done)} 个子任务没做成"
+    else:
+        out["ok"] = True
+        out["note"] = "交付" if m.get("state") == "done" else "CEO 问董事长"
     return out
 
 
 def main(argv: list) -> int:
-    keys = argv or [w["key"] for w in WAVES]
+    # 用法：chairman_all_roles.py [波号 ...]；接着等一个已经在跑的波：波号=chat_id（例如 1=oc_xxx）
+    attach = dict(a.split("=", 1) for a in argv if "=" in a)
+    keys = [a.split("=", 1)[0] for a in argv] or [w["key"] for w in WAVES]
     os.makedirs(WORK, exist_ok=True)
     results, carry = [], ""
     for wave in WAVES:
         if wave["key"] not in keys:
             continue
-        r = run_wave(wave, carry)
+        r = run_wave(wave, carry, attach.get(wave["key"], ""))
         results.append(r)
         carry = r["report"][:1500]
         print(f"{'PASS' if r['ok'] else 'FAIL'} 波{r['key']} {r['name']}（{r['seconds']}s）：{r['note']}",
