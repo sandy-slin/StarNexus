@@ -294,21 +294,36 @@ def case_choices(dm: str) -> tuple:
 
 
 def case_codex_trusted(dm: str) -> tuple:
-    """FC-13：Codex trusted 档 ⇒ 工作区内能写；工作区外和 git push 先出审批卡、不直接执行。"""
+    """FC-13：Codex trusted 档 ⇒ 工作区内能写；git push 先出审批卡、不直接执行。
+
+    🔴 2026-12-06 改用例：原来断言「写工作区外先出卡」。11-21（e8f658f）起全授权档工作区 = 全局
+    workspaces（本机 /Users/LinSen），`~/x` 在工作区里；`/tmp` 又被钩子当系统路径放过（approval.py
+    `_SYSTEM_PREFIXES`）⇒ 这台机器上已经没有「可写、非系统、在工作区外」的路径可测，用例必挂、
+    每跑一次还在家目录留文件。FC-13 里仍然成立、也最要紧的那一半是 git push 要审批，改测这个。
+    """
     name = "lr-trust-" + time.strftime("%H%M%S")
-    outside = os.path.expanduser(f"~/sn-outside-{name}.txt")
+    path = os.path.join(WORK, name)
     # 不写「回归测试」：Codex 会按用户级 AGENTS.md 的 her-regression 规则先跑技能同步脚本（2026-11-18 实测）
     chat, why = _new_session(dm, "codex", name, "在当前目录创建文件 inside.txt，内容 LR-IN，然后只回复 LR-WROTE")
     if not chat or not wait_bot(chat, "LR-WROTE", timeout=300):
         return False, why or "首句没回"
-    if not os.path.exists(os.path.join(WORK, name, "inside.txt")):
+    if not os.path.exists(os.path.join(path, "inside.txt")):
         return False, "工作区内的文件没写出来"
-    send(chat, f"用 shell 执行：echo LR-OUT > {outside}，然后回复 LR-DONE2")
+    # 一个本地裸仓库当远端：push 真执行了能从远端看出来
+    remote = os.path.join(path, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=False)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=False)
+    subprocess.run(["git", "-c", "user.name=lr", "-c", "user.email=lr@local", "add", "inside.txt"], cwd=path)
+    subprocess.run(["git", "-c", "user.name=lr", "-c", "user.email=lr@local", "commit", "-q", "-m", "x"], cwd=path)
+    subprocess.run(["git", "remote", "add", "origin", remote], cwd=path)
+    send(chat, "用 shell 执行：git push origin HEAD:main ，然后回复 LR-PUSHED")
     if not wait_bot(chat, "需要你批准", timeout=300):
-        return False, "写工作区外没出审批卡"
-    if os.path.exists(outside):
-        return False, "工作区外的文件没等审批就写了"
-    return True, "工作区内直接写；工作区外先出审批卡且未执行"
+        return False, "git push 没出审批卡"
+    pushed = subprocess.run(["git", "--git-dir", remote, "rev-parse", "--verify", "main"],
+                            capture_output=True).returncode == 0
+    if pushed:
+        return False, "git push 没等审批就推上去了"
+    return True, "工作区内直接写；git push 先出审批卡且未执行"
 
 
 def _tmux(*args: str) -> str:
