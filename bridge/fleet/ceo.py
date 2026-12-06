@@ -341,7 +341,9 @@ class Orchestrator:
             logger.warning("岗位注册表读不了，按通用会话派活", exc_info=True)
             return []
 
-    def start(self, chat_id: str, goal: str, budget: str = "") -> tuple:
+    def start(self, chat_id: str, goal: str, budget: str = "", project: tuple = ()) -> tuple:
+        """`project`：下任务卡上选的 (短名, 路径)。给了 ⇒ 所有子任务都钉在这个项目（独立评审 12-06），
+        不再让 CEO 大脑从全部项目里挑序号。"""
         goal = str(goal or "").strip()
         if not goal:
             return False, "要给 CEO 的任务是空的。发「/ceo 任务内容」。"
@@ -358,6 +360,7 @@ class Orchestrator:
                 "events": [], "created_at": self.now(), "updated_at": self.now(),
                 "budget": budget, "cap": cap, "rounds_cap": rounds,
                 "accept": accept_lines(goal),
+                "project": list(project) if project else [],
             }
             if chat_id not in self.store.chats:
                 self.store.chats[chat_id] = {"name": "", "at": self.now()}
@@ -734,6 +737,10 @@ class Orchestrator:
     def _plan(self, m: dict) -> bool:
         chat = m["chat_id"]
         projects = list(self.projects() or [])
+        pinned = m.get("project") or []
+        if len(pinned) == 2:
+            # 下任务卡上选定的项目：只给这一个，CEO 返回别的序号也落在它上面
+            projects = [(str(pinned[0]), str(pinned[1]))]
         if not projects:
             with self.store.lock:
                 m["state"] = "failed"

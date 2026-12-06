@@ -5113,8 +5113,17 @@ class Bridge(CeoUIMixin):
             logger.exception("CEO 卡片界面没起来，CEO 群里只发文字")
             return None
 
-    async def _handle_ceo_command(self, scope: str, chat_id: str, text: str) -> None:
+    def _ceo_sender_ok(self, sender: str) -> bool:
+        """纵深防御（独立评审 12-06）：真正的闸门在 on_message（非主人消息进不了 _handle）。
+        调用方带了发送人就再认一次；没带（老调用路径）按原样放行，不改变现有行为。"""
+        return not sender or sender in (getattr(getattr(self, "settings", None), "owner_open_ids", None) or ())
+
+    async def _handle_ceo_command(self, scope: str, chat_id: str, text: str, sender: str = "") -> None:
         from .fleet.ceo import CEO_HELP, parse_command
+
+        if not self._ceo_sender_ok(sender):
+            logger.warning("CEO 命令 丢弃：不是主人 sender=%s", str(sender)[:12])
+            return
 
         ceo = getattr(self, "ceo", None)
         if ceo is None:
@@ -5159,7 +5168,10 @@ class Bridge(CeoUIMixin):
         if not ok:
             self._say(chat_id, msg)
 
-    async def _maybe_ceo_text(self, scope: str, chat_id: str, text: str) -> bool:
+    async def _maybe_ceo_text(self, scope: str, chat_id: str, text: str, sender: str = "") -> bool:
+        if not self._ceo_sender_ok(sender):
+            logger.warning("CEO 群消息 丢弃：不是主人 sender=%s", str(sender)[:12])
+            return False
         ceo = getattr(self, "ceo", None)
         if ceo is None or not str(scope or "").startswith("group:"):
             return False

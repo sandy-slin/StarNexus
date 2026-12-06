@@ -309,6 +309,17 @@ class RoleCeoTest(unittest.TestCase):
         self.assertIn("验收：跑全量单测", o.status_text("oc"))
         self.assertEqual(ceo.accept_lines(""), [])
 
+    def test_card_project_pins_all_subtasks(self):
+        """独立评审（12-06）：卡上选的项目要钉死，CEO 返回别的序号也不能换到别的项目。"""
+        control = EvidControl()
+        brain = FakeBrain({"summary": "s", "subtasks": [
+            {"title": "a", "role": "dev", "project": 0, "brief": "x"},
+            {"title": "b", "role": "dev", "project": 1, "brief": "y"}]}, [self.finish()])
+        o = self.orch(brain, control)
+        _, mid = o.start("oc", "做事", project=("~/work/her", "/w/her"))
+        self.assertEqual({s[1] for s in control.starts}, {"/w/her"})
+        self.assertNotIn("remote_control", brain.prompts[0].split("## 可用项目")[1].split("##")[0])
+
     def test_status_shows_role(self):
         brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "brief": "跑测试"}]},
                           [self.finish()])

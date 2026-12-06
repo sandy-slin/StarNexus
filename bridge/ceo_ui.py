@@ -275,7 +275,8 @@ class CeoUIMixin:
             idx = int(click["proj"][1:]) if click["proj"] else 0
             if not 0 <= idx < len(draft.projects):
                 idx = 0
-            project = draft.projects[idx][1] if draft.projects else ""
+            picked = draft.projects[idx] if draft.projects else None  # (路径, 短名)
+            project = picked[1] if picked else ""
             budget = click["budget"] or ceocards.DEFAULT_BUDGET
             draft.started = True
             self._ceo_drafts().finish(draft)
@@ -283,7 +284,8 @@ class CeoUIMixin:
             loop = getattr(self, "_loop", None)
             if loop is not None:
                 asyncio.run_coroutine_threadsafe(
-                    self._ceo_open_mission(chat_id, clicker, message_id, goal, budget), loop)
+                    self._ceo_open_mission(chat_id, clicker, message_id, goal, budget,
+                                           (picked[1], picked[0]) if picked else ()), loop)
             return reply("info", "交给 CEO 了，正在建任务群",
                          ceocards._card("🧭 交给 CEO", "wathet",
                                         [ceocards._md(f"⏳ 正在建任务群……\n任务：{self._redact(task[:80])}")]),
@@ -291,7 +293,8 @@ class CeoUIMixin:
 
         mid = click["n"]
         m = ceo.store.missions.get(mid)
-        if m is None or (chat_id and m.get("chat_id") != chat_id):
+        # 独立评审（12-06）：回调没带 chat_id 时原来跳过归属检查 ⇒ 必须带、且严格等于任务所在的群
+        if m is None or not chat_id or m.get("chat_id") != chat_id:
             return reply("error", "这个任务找不到了", result="拒绝:任务")
         if op in ("accept", "reject"):
             ok, msg = ceo.decide(m["chat_id"], mid, op)
@@ -349,7 +352,8 @@ class CeoUIMixin:
             logger.exception("CEO 子任务群发说明 / 状态卡失败")
         return bound
 
-    async def _ceo_open_mission(self, dm_chat: str, owner: str, card_msg: str, goal: str, budget: str) -> None:
+    async def _ceo_open_mission(self, dm_chat: str, owner: str, card_msg: str, goal: str, budget: str,
+                                project: tuple = ()) -> None:
         """后台：建 CEO 群 → 设成 CEO 群 → 开任务 → 私聊那张卡换成「进群」。"""
         from .fleet import ceocards
 
@@ -373,7 +377,7 @@ class CeoUIMixin:
             ceo.mark_chat(chat, name)
             self._say(chat, "🧭 这个群是 CEO 任务群。进展和交付都在这里；在群里说话就是对 CEO 说。"
                             "发「/ceo 状态」看进度，「/ceo 停」叫停。")
-        ok, mid = await asyncio.to_thread(ceo.start, target, goal, budget)
+        ok, mid = await asyncio.to_thread(ceo.start, target, goal, budget, project)
         if not ok:
             error = mid
         button = await self._group_enter_button(chat) if chat else None

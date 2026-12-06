@@ -111,6 +111,7 @@ class TaskCardTest(unittest.TestCase):
         m = self.b.ceo.store.latest("oc_ceo_new")
         self.assertEqual(m["budget"], "fast")
         self.assertIn("项目：her", m["goal"])
+        self.assertEqual(m["project"], ["her", "/w/her"])  # 卡上选的项目落盘，派活时钉死
         self.assertIn("任务群", json.dumps(self.b.patched[-1], ensure_ascii=False))
         # 同一张卡再点不会再开一个
         resp = self.b._on_ceo_card_click(event(ceocards.value("go", d.nonce), {ceocards.TASK_INPUT: "x"}),
@@ -169,6 +170,13 @@ class DeliveryClickTest(unittest.TestCase):
         self.assertIn("已退回", toast(self.click("reject")))
         self.assertEqual(self.b.ceo.store.missions[self.mid]["verdict"], "reject")
 
+    def test_missing_chat_id_refused(self):
+        """独立评审（12-06）：回调没带 open_chat_id 不能跳过任务归属检查。"""
+        v = ceocards.value("accept", self.mid)
+        resp = self.b._on_ceo_card_click(event(v, chat=""), "ou_me", v)
+        self.assertIn("找不到", toast(resp))
+        self.assertNotIn("verdict", self.b.ceo.store.missions[self.mid])
+
     def test_other_chat_and_stranger(self):
         self.assertIn("找不到", toast(self.click("accept", chat="oc_other")))
         self.click("accept", who="ou_other")
@@ -214,3 +222,36 @@ class SubtaskGroupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NonOwnerCannotReachCeoTest(unittest.TestCase):
+    """独立评审（12-06）担心「普通成员在 CEO 群里发 /ceo 停 / 普通话就能操作 CEO」。
+    实际闸门在 on_message：非主人的消息在进 _handle 之前就丢了。这里钉住它，别哪天被挪走。"""
+
+    def test_non_owner_group_message_dropped_before_handle(self):
+        b = app_mod.Bridge.__new__(app_mod.Bridge)
+        b.settings = SimpleNamespace(owner_open_ids=frozenset({"ou_me"}))
+        b.touch = lambda: None
+        b._seen_messages = {}
+        b._loop = object()
+        reached = []
+        b._handle = lambda *a: reached.append(a)
+        message = SimpleNamespace(message_id="om_x", message_type="text", chat_id="oc_ceo", chat_type="group",
+                                  content=json.dumps({"text": "/ceo 停"}), mentions=None, create_time=None)
+        data = SimpleNamespace(event=SimpleNamespace(
+            sender=SimpleNamespace(sender_type="user", sender_id=SimpleNamespace(open_id="ou_stranger")),
+            message=message))
+        with mock.patch.object(app_mod.asyncio, "run_coroutine_threadsafe", lambda coro, loop: reached.append(coro)):
+            b.on_message(data)
+        self.assertEqual(reached, [])
+
+    def test_ceo_entry_points_refuse_non_owner_directly(self):
+        """纵深防御：_handle_ceo_command / _maybe_ceo_text 自己也认发送人（调用方传了才查）。"""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        b = make_bridge(root)
+        b.ceo.mark_chat("oc_ceo")
+        self.assertFalse(run(b._maybe_ceo_text("group:oc_ceo", "oc_ceo", "做事", sender="ou_stranger")))
+        run(b._handle_ceo_command("group:oc_ceo", "oc_ceo", "/ceo 退出", sender="ou_stranger"))
+        self.assertTrue(b.ceo.is_ceo_chat("oc_ceo"))
+        self.assertTrue(run(b._maybe_ceo_text("group:oc_ceo", "oc_ceo", "做事", sender="ou_me")))
