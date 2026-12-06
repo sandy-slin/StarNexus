@@ -118,6 +118,22 @@ class TaskCardTest(unittest.TestCase):
                                          "ou_me", ceocards.value("go", d.nonce))
         self.assertIn("过期", toast(resp))
 
+    def test_one_sentence_infers_project_and_budget(self):
+        """2.0.2：卡上只写一句话，项目和预算从话里推断。"""
+        d = self.draft()
+        loop = asyncio.new_event_loop()
+        self.b._loop = loop
+        scheduled = []
+        with mock.patch.object(app_mod.asyncio, "run_coroutine_threadsafe",
+                               lambda coro, lp: scheduled.append(coro)):
+            self.b._on_ceo_card_click(event(ceocards.value("go", d.nonce), {ceocards.TASK_INPUT: "快速看下 her 的日志"}),
+                                      "ou_me", ceocards.value("go", d.nonce))
+        loop.run_until_complete(scheduled[0])
+        loop.close()
+        m = self.b.ceo.store.latest("oc_ceo_new")
+        self.assertEqual(m["budget"], "fast")
+        self.assertEqual(m["project"], ["her", "/w/her"])
+
     def test_go_without_task(self):
         d = self.draft()
         resp = self.b._on_ceo_card_click(event(ceocards.value("go", d.nonce), {}), "ou_me",

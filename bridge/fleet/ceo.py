@@ -774,13 +774,22 @@ class Orchestrator:
                     asked_name = asked.name if asked is not None else want
                     notes.append(f"{i} 号想派给「{asked_name}」（未上岗），改派"
                                  f"「{role.name if role else GENERIC}」")
-            tool = raw.get("tool") if raw.get("tool") in TOOLS else ""
-            if role is not None and role.tool in TOOLS and (not tool or not raw.get("model")):
-                tool = tool or role.tool
-            tool = tool or "claude"
-            model = clean_model(tool, raw.get("model"))
-            if not model and role is not None and role.tool == tool:
-                model = clean_model(tool, role.model)
+            # Q6（主人授权自主决策，2026-12-06 按推荐定）：按岗位派活时，工具和模型以岗位定义为准，
+            # CEO 大脑给的不一样就改回去并写明 —— 否则岗位定义里的工具 / 模型形同虚设。
+            # 只有岗位定义里没写模型（空 = 工具默认）时，才用 CEO 给的。通用会话照旧由 CEO 选。
+            want_tool = raw.get("tool") if raw.get("tool") in TOOLS else ""
+            want_model = clean_model(want_tool or "claude", raw.get("model"))
+            if role is not None and role.tool in ("claude", "codex"):
+                tool = role.tool
+                model = clean_model(tool, role.model) or (want_model if want_tool == tool else "")
+                asked = (want_tool and want_tool != tool) or (want_model and role.model and want_model != model)
+                if asked:
+                    notes.append(f"{i} 号「{role.name}」按岗位定义用 {LABELS.get(tool, tool)}"
+                                 f"{' ' + model if model else ''}（CEO 想用 "
+                                 f"{LABELS.get(want_tool, want_tool or '')}{' ' + want_model if want_model else ''}）")
+            else:
+                tool = want_tool or "claude"
+                model = want_model if want_tool else clean_model(tool, raw.get("model"))
             try:
                 idx = int(raw.get("project", 0))
             except (TypeError, ValueError):
