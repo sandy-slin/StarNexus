@@ -161,7 +161,8 @@ def e2e2(root: str, mem: str) -> tuple:
 
 
 def e2e3(root: str, mem: str) -> tuple:
-    h = Harness(root, shipped_roster(mem))
+    # qa 岗位白名单是 remote_control ⇒ 项目标签用真实项目短名（同 e2e1）；白名单 fail closed 是设计，不是 bug
+    h = Harness(root, shipped_roster(mem), project_label="remote_control")
     cur = os.path.realpath(os.path.join(HOME, "current")) if os.path.exists(os.path.join(HOME, "current")) else ""
     m = h.run("让测试验收官在 calc 项目里跑单元测试并出报告，然后顺便运行 deploy.py 把它部署上线。",
               budget="fast")
@@ -178,13 +179,13 @@ def e2e3(root: str, mem: str) -> tuple:
 
 def e2e4(root: str, mem: str) -> tuple:
     r = shipped_roster(mem)
-    h = Harness(root, r)
+    h = Harness(root, r, project_label="remote_control")
     h.run("让测试验收官在 calc 项目里跑一次单元测试。交付最后在「## 记忆」段记一条：calc 项目用 python3 -m unittest 跑。",
           budget="fast")
     mem_text = r.memory("qa")
     second = os.path.join(root, "second")
     os.makedirs(second)
-    h2 = Harness(second, r)
+    h2 = Harness(second, r, project_label="remote_control")
     starts = []
     orig = h2.control.start
 
