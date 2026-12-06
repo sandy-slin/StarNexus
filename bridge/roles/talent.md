@@ -2,7 +2,7 @@
 id: talent
 name: 人才助理
 line: 管理
-on_duty: false
+on_duty: true
 tool: claude
 model: claude-sonnet-5-5
 projects: []

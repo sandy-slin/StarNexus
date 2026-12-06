@@ -142,7 +142,7 @@ class BuildCeoTest(unittest.TestCase):
         home = tempfile.mkdtemp()
         ceo = bridge._build_ceo(home)
         self.assertIsNotNone(ceo.roster)
-        self.assertEqual(sorted(r.id for r in ceo.roster.on_duty()), ["chief", "qa", "release"])
+        self.assertEqual(len(ceo.roster.on_duty()), 14)  # 2026-12-06：14 个岗位全部上岗
         self.assertEqual(ceo.roster.memory_dir, os.path.join(home, "roles"))
 
     def test_builds_when_roster_breaks(self):

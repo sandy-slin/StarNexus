@@ -185,7 +185,9 @@ class ShippedRolesTest(unittest.TestCase):
         r = roles.Roster(roles.DEFS_DIR, "")
         self.assertEqual(r.load(), [])
         self.assertEqual(len(r.all()), 14)
-        self.assertEqual(sorted(x.id for x in r.on_duty()), ["chief", "qa", "release"])
+        # 2026-12-06 主人要求「把所有 agents 都调度上」⇒ 14 个岗位全部上岗
+        self.assertEqual(len(r.on_duty()), 14)
+        self.assertIn("qa", [x.id for x in r.on_duty()])
         deployers = [x.id for x in r.all() if "deploy" in x.can]
         self.assertEqual(deployers, ["release"])
         readers = sorted(x.id for x in r.all() if "read_chats" in x.can)

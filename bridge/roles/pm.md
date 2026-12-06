@@ -2,7 +2,7 @@
 id: pm
 name: 需求官
 line: 研发
-on_duty: false
+on_duty: true
 tool: claude
 model: claude-opus-5-5
 projects: []

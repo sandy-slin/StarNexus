@@ -2,7 +2,7 @@
 id: reporter
 name: 周报官
 line: 管理
-on_duty: false
+on_duty: true
 tool: claude
 model: claude-sonnet-5-5
 projects: []

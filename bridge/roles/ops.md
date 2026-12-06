@@ -2,7 +2,7 @@
 id: ops
 name: 运维管家
 line: 后勤
-on_duty: false
+on_duty: true
 tool: claude
 model: claude-haiku-5-5
 projects: []

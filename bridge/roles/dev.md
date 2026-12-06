@@ -2,7 +2,7 @@
 id: dev
 name: 开发
 line: 研发
-on_duty: false
+on_duty: true
 tool: codex
 model: 
 projects: []

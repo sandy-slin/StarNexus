@@ -760,11 +760,9 @@ def case_ceo_status_role(dm: str) -> tuple:
         return False, why
     if not send(chat, "/ceo 状态"):
         return False, "发 /ceo 状态失败"
-    got = wait_bot(chat, "CEO", timeout=60)
-    if not got:
-        return False, "没等到状态回复"
-    if "还没有 CEO 任务" not in got:
-        return False, f"新群应回「还没有 CEO 任务」，实际：{got[:80]}"
+    # 不能只等「CEO」：设群那条回复里就有这两个字（2026-12-06 实测误判）
+    if not wait_bot(chat, "还没有 CEO 任务", timeout=60):
+        return False, "没等到「还没有 CEO 任务」：" + " | ".join(t[:60] for t in bot_texts(chat, 5))
     return True, "新 CEO 群状态回复正常"
 
 

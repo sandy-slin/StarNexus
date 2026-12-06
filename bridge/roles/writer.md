@@ -2,7 +2,7 @@
 id: writer
 name: 文稿官
 line: 管理
-on_duty: false
+on_duty: true
 tool: claude
 model: claude-opus-5-5
 projects: []

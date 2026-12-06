@@ -2,7 +2,7 @@
 id: quality
 name: 质量与流程官
 line: 质量
-on_duty: false
+on_duty: true
 tool: claude
 model: claude-sonnet-5-5
 projects: []
