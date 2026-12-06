@@ -44,10 +44,33 @@ STOPPED_BY_OWNER = "这一轮已按你的要求停下。会话还在，直接说
 STEER_OK = "↪️ 已插进正在跑的这一轮，它做完手上这一步就会看到。"
 WHY_STEER_NOT_RUNNING = "这一轮已经结束或不是从飞书起的，插不进去。"
 SERVICE_START_BACKOFF_SEC = 300.0
-# 2026-11-17 实测：opencode 自己的默认模型（本机是 grok-4.6）走一次工具调用要 4~8 分钟，
-# 甚至一个「建个文件」都超时；`cpa-gui/gpt-5.6-luna` 同样的事 5 秒做完。
-# 默认用它，想换就设 CARHER_OPENCODE_MODEL。
-DEFAULT_MODEL = os.environ.get("CARHER_OPENCODE_MODEL", "cpa-gui/gpt-5.6-luna")
+# 2026-11-17 实测：opencode 自己的默认模型（当时是 grok-4.6）走一次工具调用要 4~8 分钟；
+# 于是这里写死了 `cpa-gui/gpt-5.6-luna`。
+# 🔴 2026-12-06：上游代理已经没有 gpt-5.6-luna ⇒ 写死的默认让所有 opencode 会话首句就失败
+# （真机 steer_opencode「首句没回」，一直被误判成 grok-4.6 的问题）。
+# 改成：环境变量 > 主人自己在 ~/.config/opencode/opencode.json 里设的 `model` > 兜底。
+# 跟着主人的配置走，上游模型再变也只需要改他自己的那一处。
+OPENCODE_CONFIG = os.path.expanduser("~/.config/opencode/opencode.json")
+FALLBACK_MODEL = "cpa-gui/claude-opus-5-5"
+
+
+def configured_model(path: str = "") -> str:
+    """主人在 opencode 配置里设的默认模型（`provider/model`）；读不到或格式不对 ⇒ 空串。"""
+    try:
+        import json as _json
+
+        with open(path or OPENCODE_CONFIG, encoding="utf-8") as fh:
+            model = _json.load(fh).get("model")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return model if isinstance(model, str) and "/" in model and len(model) <= 120 else ""
+
+
+def default_model() -> str:
+    return os.environ.get("CARHER_OPENCODE_MODEL") or configured_model() or FALLBACK_MODEL
+
+
+DEFAULT_MODEL = default_model()  # 兼容老调用；新代码用 default_model()（每次现读配置）
 
 
 def is_session_id(value: Any) -> bool:
@@ -261,7 +284,7 @@ class OpencodeAdapter(Adapter):
         argv = [self._bin(), "run"] + (["--standalone"] if standalone else []) + ["--format", "json"]
         if (mode or "readonly") in ("trusted", "write"):
             argv.append("--auto")
-        argv += ["-m", model or DEFAULT_MODEL]
+        argv += ["-m", model or default_model()]
         if sid:
             argv += ["-s", sid]
         if fork:
