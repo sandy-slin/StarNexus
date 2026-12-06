@@ -693,7 +693,84 @@ def case_toolbar_codex(dm: str) -> tuple:
     return False, f"群上的按钮 {len(got)} 个，应有 {len(want)} 个"
 
 
+def _me() -> str:
+    d = lark("contact", "+get-user")
+    data = d.get("data") or {}
+    user = data.get("user") or data
+    return str(user.get("open_id") or "")
+
+
+def _ceo_group(dm: str, name: str) -> tuple:
+    """机器人建一个群（主人是林森，机器人自己在群里），设成 CEO 群 → (chat_id, 失败原因)。
+
+    建群只能用机器人身份（飞书接口限制 tenant_access_token），所以这里不带 `--as user`。
+    """
+    owner = _me()
+    if not owner:
+        return "", "读不到自己的 open_id"
+    out = subprocess.run(["lark-cli", "im", "chats", "create", "--as", "bot", "--format", "json",
+                          "--data", json.dumps({"name": name, "owner_id": owner,
+                                                "chat_mode": "group", "chat_type": "private"})],
+                         capture_output=True, text=True, timeout=60)
+    try:
+        d = json.loads(out.stdout or "{}")
+    except json.JSONDecodeError:
+        return "", f"建群返回看不懂：{out.stdout[:120]}{out.stderr[:120]}"
+    chat = str((d.get("data") or {}).get("chat_id") or "")
+    if not chat:
+        return "", f"建群失败：{str(d)[:160]}"
+    time.sleep(4)
+    if not send(chat, "/ceo 群"):
+        return "", "发 /ceo 群失败"
+    if not wait_bot(chat, "CEO 群", timeout=60):
+        return "", "没等到「这个群现在是 CEO 群」"
+    return chat, ""
+
+
+def case_ceo_role(dm: str) -> tuple:
+    """2.0.0 / CHA-03：CEO 按岗位派活，分工消息带岗位名，交付里带证据（服务端判定）。"""
+    name = "SN·回归·CEO岗位·" + time.strftime("%H%M%S")
+    chat, why = _ceo_group(dm, name)
+    if not chat:
+        return False, why
+    path = os.path.join(WORK, "lr-ceo-" + time.strftime("%H%M%S"))
+    os.makedirs(path, exist_ok=True)
+    with open(os.path.join(path, "test_x.py"), "w", encoding="utf-8") as fh:
+        fh.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        self.assertEqual(1, 2)\n")
+    if not send(chat, f"/ceo 在 {path} 里跑 python3 -m unittest 并报告失败原因，只报告不要改代码"):
+        return False, "发 /ceo 任务失败"
+    if not wait_bot(chat, "CEO 分工", timeout=240):
+        return False, "没等到 CEO 分工"
+    plan = "\n".join(bot_texts(chat, 30))
+    if "测试验收官" not in plan:
+        return False, "分工消息里没有岗位名（应派给测试验收官）"
+    if not wait_bot(chat, "交付", timeout=900):
+        return False, "15 分钟内没等到交付"
+    if any("无证据" in t for t in bot_texts(chat, 40)):
+        return False, "交付标了无证据"
+    return True, f"{name}：按岗位派活并交付"
+
+
+def case_ceo_status_role(dm: str) -> tuple:
+    """CH-11：/ceo 状态 显示岗位名。依赖 ceo_role 先跑过（同一个群也行，另建一个更干净）。"""
+    name = "SN·回归·CEO状态·" + time.strftime("%H%M%S")
+    chat, why = _ceo_group(dm, name)
+    if not chat:
+        return False, why
+    if not send(chat, "/ceo 状态"):
+        return False, "发 /ceo 状态失败"
+    got = wait_bot(chat, "CEO", timeout=60)
+    if not got:
+        return False, "没等到状态回复"
+    if "还没有 CEO 任务" not in got:
+        return False, f"新群应回「还没有 CEO 任务」，实际：{got[:80]}"
+    return True, "新 CEO 群状态回复正常"
+
+
 CASES = {
+    "ceo_role": case_ceo_role,
+    "ceo_status_role": case_ceo_status_role,
     "toolbar_codex": case_toolbar_codex,
     "ns_claude": case_ns_claude,
     "ns_codex": case_ns_codex,
