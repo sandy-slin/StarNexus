@@ -590,6 +590,25 @@ def status(dep: Deployer) -> str:
     return "\n".join(lines)
 
 
+CEO_ACTIVE = ("planning", "running", "waiting_human")
+
+
+def ceo_active(home: str) -> list:
+    """还没结束的 CEO 任务 → [(任务 id, 目标前 30 字)]。
+
+    🔴 2026-12-06 真机：主人 22:44 下的 CEO 任务正在跑，22:45 部署开发版重启服务把它打断了，
+    主人随后的补充被当成新任务。CEO 任务在后台线程里跑，**不在 inflight.json 里**，所以原来的
+    「忙不忙」判断看不见它。部署（含 --from local）和自升级都要先看这里。
+    """
+    try:
+        with open(os.path.join(home, "ceo_missions.json"), encoding="utf-8") as fh:
+            missions = json.load(fh).get("missions") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [(str(m.get("id", "")), " ".join(str(m.get("goal", "")).split())[:30])
+            for m in missions if isinstance(m, dict) and m.get("state") in CEO_ACTIVE]
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(description="StarNexus 部署：releases/ + current 链接，起不来自动回滚")
     ap.add_argument("--from", dest="source", choices=("local", "github"), help="代码来源")
@@ -600,6 +619,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--rollback", action="store_true", help="切回上一个保留的版本")
     ap.add_argument("--adopt", default="", metavar="NAME", help="一次性迁移：把现有 bridge/ 登记成 releases/NAME")
     ap.add_argument("--home", default=APP_HOME, help=argparse.SUPPRESS)
+    ap.add_argument("--interrupt-ceo", action="store_true",
+                    help="有 CEO 任务在跑也照样部署（会把它打断成「被重启打断」，要发 /ceo 继续）")
     args = ap.parse_args(argv)
     dep = Deployer(args.home)
     if args.status:
@@ -619,6 +640,14 @@ def main(argv: Optional[list] = None) -> int:
             return rollback(dep, args.trigger)
         if not args.source:
             ap.error("需要 --from local|github，或 --status / --rollback / --adopt")
+        active = ceo_active(dep.home)
+        if active and not args.interrupt_ceo:
+            log("有 CEO 任务还没结束，这次不部署（重启会打断它）："
+                + "；".join(f"{mid} {goal}" for mid, goal in active)
+                + "。等它交付，或确认要打断就加 --interrupt-ceo")
+            return 4
+        if active:
+            log("加了 --interrupt-ceo：照样部署，会打断 " + "、".join(mid for mid, _ in active))
         repo = os.path.abspath(args.repo) if args.source == "local" else ""
         if args.source == "local":
             top = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], capture_output=True, text=True)

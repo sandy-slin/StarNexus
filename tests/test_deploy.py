@@ -428,6 +428,19 @@ class UpgradeTest(DeployBase):
         self.assertEqual(self.code(), "V2")
         self.assertIn("--now", self.notes[-1])
 
+    def test_up16_running_ceo_mission_counts_as_busy(self):
+        """2026-12-06 真机：CEO 任务不在 inflight.json 里，自升级看不见它 ⇒ 重启打断了主人的任务。"""
+        svc, dep, up = self.make_up()
+        commit_change(self.repo, "V2", tag="1.1.0")
+        with open(os.path.join(self.home, "ceo_missions.json"), "w") as fh:
+            json.dump({"missions": [{"id": "m1", "state": "running", "goal": "汇总今天的更新"}]}, fh)
+        self.assertEqual(up.tick(), "busy")
+        self.assertIn("CEO", up.busy())
+        self.assertEqual(self.code(), "V1")
+        with open(os.path.join(self.home, "ceo_missions.json"), "w") as fh:
+            json.dump({"missions": [{"id": "m1", "state": "done", "goal": "x"}]}, fh)
+        self.assertEqual(up.busy(), "")
+
     def test_up15_ls_remote_retries_then_installs(self):
         svc, dep, up = self.make_up()
         c2 = commit_change(self.repo, "V2", tag="1.1.0")
@@ -457,3 +470,38 @@ class GuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CeoGuardTest(unittest.TestCase):
+    """deploy.py --from local / github：有 CEO 任务没结束就不部署，除非 --interrupt-ceo。"""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def write(self, states):
+        with open(os.path.join(self.home, "ceo_missions.json"), "w") as fh:
+            json.dump({"missions": [{"id": f"m{i}", "state": st, "goal": "目标" * 40} for i, st in enumerate(states)]}, fh)
+
+    def test_ceo_active_lists_unfinished_only(self):
+        self.write(["running", "done", "waiting_human", "interrupted", "planning", "cancelled"])
+        self.assertEqual([m for m, _ in deploy.ceo_active(self.home)], ["m0", "m2", "m4"])
+        self.assertTrue(all(len(g) <= 30 for _, g in deploy.ceo_active(self.home)))
+
+    def test_missing_or_bad_file_is_not_active(self):
+        self.assertEqual(deploy.ceo_active(self.home), [])
+        with open(os.path.join(self.home, "ceo_missions.json"), "w") as fh:
+            fh.write("{bad")
+        self.assertEqual(deploy.ceo_active(self.home), [])
+
+    def test_main_refuses_then_flag_overrides(self):
+        from unittest import mock
+
+        self.write(["running"])
+        with mock.patch.object(deploy.Deployer, "deploy",
+                               lambda self, *a, **k: {"outcome": "deployed"}) as _:
+            self.assertEqual(deploy.main(["--home", self.home, "--from", "github", "9.9.9"]), 4)
+            self.assertEqual(deploy.main(["--home", self.home, "--from", "github", "9.9.9", "--interrupt-ceo"]), 0)
+        self.write(["done"])
+        with mock.patch.object(deploy.Deployer, "deploy", lambda self, *a, **k: {"outcome": "deployed"}):
+            self.assertEqual(deploy.main(["--home", self.home, "--from", "github", "9.9.9"]), 0)
