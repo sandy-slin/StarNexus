@@ -335,9 +335,9 @@ class Catalog:
                         elif re.match(r"^\s*\[", line):
                             break
             elif tool == "opencode":
-                from .opencode import DEFAULT_MODEL
+                from .opencode import default_model
 
-                model = DEFAULT_MODEL
+                model = default_model()
         except (OSError, ValueError, ImportError):
             return Choice()
         model = model if safe_name(model) else ""
@@ -356,7 +356,7 @@ class Catalog:
     def _read_opencode(self) -> tuple:
         """opencode 的模型：`~/.config/opencode/opencode.json` 的 provider.*.models（provider/model 全名）。
 
-        默认用的那个（`fleet/opencode.DEFAULT_MODEL`，实测快的）排第一；opencode 没有 effort。
+        默认用的那个（`fleet/opencode.default_model()`：主人 opencode 配置里的 model）排第一；opencode 没有 effort。
         """
         path = os.path.expanduser("~/.config/opencode/opencode.json")
         with open(path, encoding="utf-8") as handle:
@@ -368,7 +368,9 @@ class Catalog:
                 if safe_name(full):
                     names.append(full)
         try:
-            from .opencode import DEFAULT_MODEL
+            from .opencode import default_model
+
+            DEFAULT_MODEL = default_model()
         except Exception:  # noqa: BLE001
             DEFAULT_MODEL = ""
         if DEFAULT_MODEL in names:

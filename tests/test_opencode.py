@@ -136,3 +136,46 @@ class PwdEnvTest(unittest.TestCase):
         OpencodeAdapter(jobs=FleetJobs(), runner=R(), db_path="/nonexistent", binary="/bin/opencode").start(d, "hi")
         self.assertEqual(seen["env"]["PWD"], d)
         self.assertEqual(seen["cwd"], d)
+
+
+class DefaultModelFollowsConfigTest(unittest.TestCase):
+    """2026-12-06 真机：写死的 cpa-gui/gpt-5.6-luna 上游已下线 ⇒ opencode 首句全挂。默认改跟主人的 opencode 配置。"""
+
+    def test_reads_model_from_opencode_json(self):
+        import json as _json
+        import os as _os
+        import tempfile as _tf
+        from unittest import mock as _mock
+
+        from bridge.fleet import opencode as oc
+
+        with _tf.TemporaryDirectory() as d:
+            p = _os.path.join(d, "opencode.json")
+            with open(p, "w") as fh:
+                _json.dump({"model": "cpa-gui/claude-opus-5-5"}, fh)
+            self.assertEqual(oc.configured_model(p), "cpa-gui/claude-opus-5-5")
+            # default_model() 不带参数时读 OPENCODE_CONFIG：把它指到这份文件
+            with _mock.patch.object(oc, "OPENCODE_CONFIG", p):
+                env = {k: v for k, v in _os.environ.items() if k != "CARHER_OPENCODE_MODEL"}
+                with _mock.patch.dict(_os.environ, env, clear=True):
+                    self.assertEqual(oc.default_model(), "cpa-gui/claude-opus-5-5")
+
+    def test_env_wins_and_bad_config_falls_back(self):
+        import os as _os
+        import tempfile as _tf
+        from unittest import mock as _mock
+
+        from bridge.fleet import opencode as oc
+
+        with _mock.patch.dict(_os.environ, {"CARHER_OPENCODE_MODEL": "x/y"}):
+            self.assertEqual(oc.default_model(), "x/y")
+        with _tf.TemporaryDirectory() as d:
+            bad = _os.path.join(d, "opencode.json")
+            with open(bad, "w") as fh:
+                fh.write("{not json")
+            self.assertEqual(oc.configured_model(bad), "")
+            self.assertEqual(oc.configured_model(_os.path.join(d, "missing.json")), "")
+        with _mock.patch.dict(_os.environ, {}, clear=False):
+            _os.environ.pop("CARHER_OPENCODE_MODEL", None)
+            with _mock.patch.object(oc, "configured_model", lambda path="": ""):
+                self.assertEqual(oc.default_model(), oc.FALLBACK_MODEL)
