@@ -115,6 +115,20 @@ class RoleCeoTest(unittest.TestCase):
         self.assertEqual(control.starts[0][1], "/w/rc")
         self.assertIn("测试验收官", self.texts())
 
+    def test_whitelist_matches_path_style_project_names(self):
+        """真机项目短名带路径（~/work/remote_control），白名单只写最后一级也要认得出。"""
+        control = EvidControl()
+        brain = FakeBrain({"summary": "s", "subtasks": [
+            {"title": "测", "role": "qa", "project": 0, "brief": "跑测试"}]}, [self.finish()])
+        store = ceo.MissionStore(os.path.join(self.dir, "p.json"))
+        o = ceo.Orchestrator(store, brain, control, lambda c, t: self.said.append((c, t)),
+                             policy=lambda: SimpleNamespace(mode="trusted"),
+                             projects=lambda: [("~/work/her", "/w/her"), ("~/work/remote_control", "/w/rc")],
+                             spawn=lambda fn: fn(), roster=self.roster())
+        _, mid = o.start("oc", "跑回归")
+        self.assertEqual(o.store.missions[mid]["subtasks"][0]["project"], "~/work/remote_control")
+        self.assertEqual(control.starts[0][1], "/w/rc")
+
     def test_off_duty_substituted(self):
         brain = FakeBrain({"summary": "s", "subtasks": [
             {"title": "需求", "role": "pm", "brief": "写需求"},

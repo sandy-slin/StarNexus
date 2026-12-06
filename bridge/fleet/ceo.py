@@ -695,8 +695,13 @@ class Orchestrator:
             except (TypeError, ValueError):
                 idx = 0
             name, path = projects[idx] if 0 <= idx < len(projects) else projects[0]
-            if role is not None and role.projects and name not in role.projects:
-                allowed = [p for p in projects if p[0] in role.projects]
+            # 🔴 2026-12-06 真机：项目短名是「~/work/remote_control」这种带路径的，岗位白名单写的是
+            # 「remote_control」⇒ 原来按全名比，白名单永远对不上、形同没有。改成按最后一级目录名比。
+            def _base(label: str) -> str:
+                return str(label or "").rstrip("/").rsplit("/", 1)[-1]
+
+            if role is not None and role.projects and _base(name) not in role.projects:
+                allowed = [p for p in projects if _base(p[0]) in role.projects]
                 if allowed:
                     name, path = allowed[0]
             brief = str(raw.get("brief") or raw.get("title") or "").strip()
