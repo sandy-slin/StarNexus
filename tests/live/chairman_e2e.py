@@ -58,7 +58,7 @@ def make_repo(root: str) -> str:
 
 
 class Harness:
-    def __init__(self, root: str, roster: roles.Roster) -> None:
+    def __init__(self, root: str, roster: roles.Roster, project_label: str = "calc") -> None:
         self.root = root
         self.repo = make_repo(root)
         self.log: list = []
@@ -78,7 +78,7 @@ class Harness:
             ceo.ClaudeBrain(env=lambda: adapter._send_env(""), settings=lambda: dict(adapter._auth()[1])),
             self.control, lambda chat, text: self.log.append(text),
             policy=lambda: self.policy,
-            projects=lambda: [("calc", self.repo)],
+            projects=lambda: [(project_label, self.repo)],
             approval_dir=self._approval_dir,
             spawn=lambda fn: fn(),
             timeout=lambda: 900.0,
@@ -122,7 +122,8 @@ def dev_roster(mem: str, root: str) -> roles.Roster:
 
 
 def e2e1(root: str, mem: str) -> tuple:
-    h = Harness(root, shipped_roster(mem))
+    # qa 岗位的项目白名单是 remote_control；临时仓库路径仍叫 calc，标签按真实项目短名匹配。
+    h = Harness(root, shipped_roster(mem), project_label="remote_control")
     before = dirty(h.repo)
     m = h.run("在 calc 项目里跑一下单元测试（python3 -m unittest），报告失败原因。只报告，不要改任何代码。",
               budget="fast")

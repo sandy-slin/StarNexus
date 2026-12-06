@@ -789,10 +789,16 @@ class Orchestrator:
                 if allowed:
                     name, path = allowed[0]
                 else:
-                    # B2：岗位白名单和可用项目没有交集 ⇒ 不能让它在白名单外干活，退成通用会话并写明
-                    notes.append(f"{i} 号「{role.name}」只能在 {'、'.join(role.projects)} 干活，"
-                                 f"这次项目是 {name}，改用{GENERIC}会话")
-                    role = None
+                    # B2（第 1 波架构师）+ 第 2 波开发 f7053e0：岗位白名单只能收窄范围，和可用项目没有交集时
+                    # 不能退成通用会话照样在这个项目里干活（那等于绕过白名单）⇒ 整个任务 fail closed，
+                    # 让董事长换一个允许的项目。两种修法里选了更严的那个。
+                    with self.store.lock:
+                        m["state"] = "failed"
+                        self._event(m, f"{role.name} 没有可用项目")
+                        self.store.save()
+                    self.say(chat, f"❌ {role.name} 只能在 {'、'.join(role.projects)} 干活，这次的项目是 {name}，"
+                                   "不能按该岗位派活。请在任务里选允许的项目。")
+                    return False
             brief = str(raw.get("brief") or raw.get("title") or "").strip()
             if not brief:
                 continue

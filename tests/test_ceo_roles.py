@@ -129,6 +129,23 @@ class RoleCeoTest(unittest.TestCase):
         self.assertEqual(o.store.missions[mid]["subtasks"][0]["project"], "~/work/remote_control")
         self.assertEqual(control.starts[0][1], "/w/rc")
 
+    def test_project_whitelist_without_available_project_does_not_widen_scope(self):
+        """没有白名单项目时，不能退回到 CEO 选中的越权项目。"""
+        with open(os.path.join(self.defs, "qa.md"), "w", encoding="utf-8") as fh:
+            fh.write(ROLE.format(id="qa", name="测试验收官", line="研发", on="true",
+                                 tool="claude", model="claude-sonnet-5-5", projects="[missing]", can="[test]"))
+        control = EvidControl()
+        brain = FakeBrain({"summary": "s", "subtasks": [
+            {"title": "测", "role": "qa", "project": 0, "brief": "跑测试"}]}, [self.finish()])
+        o = self.orch(brain, control)
+
+        _, mid = o.start("oc", "跑回归")
+
+        self.assertEqual(o.store.missions[mid]["state"], "failed")
+        self.assertEqual(control.starts, [])
+        self.assertIn("不能按该岗位派活", self.texts())
+        self.assertIn("只能在 missing 干活", self.texts())
+
     def test_off_duty_substituted(self):
         brain = FakeBrain({"summary": "s", "subtasks": [
             {"title": "需求", "role": "pm", "brief": "写需求"},
@@ -291,19 +308,6 @@ class RoleCeoTest(unittest.TestCase):
         self.assertEqual(o.store.missions[mid]["accept"], ["跑全量单测", "报告失败条数", "不要改代码"])
         self.assertIn("验收：跑全量单测", o.status_text("oc"))
         self.assertEqual(ceo.accept_lines(""), [])
-
-    def test_whitelist_no_overlap_falls_back_to_generic(self):
-        """B2：白名单和可用项目没有交集 ⇒ 退成通用会话，不在白名单外干活。"""
-        brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "project": 0, "brief": "x"}]},
-                          [self.finish()])
-        store = ceo.MissionStore(os.path.join(self.dir, "w.json"))
-        o = ceo.Orchestrator(store, brain, EvidControl(), lambda c, t: self.said.append((c, t)),
-                             policy=lambda: SimpleNamespace(mode="trusted"),
-                             projects=lambda: [("~/work/her", "/w/her")], spawn=lambda fn: fn(), roster=self.roster())
-        _, mid = o.start("oc", "跑回归")
-        sub = o.store.missions[mid]["subtasks"][0]
-        self.assertEqual((sub["role"], sub["role_name"]), ("", ceo.GENERIC))
-        self.assertIn("只能在 remote_control 干活", self.texts())
 
     def test_status_shows_role(self):
         brain = FakeBrain({"summary": "s", "subtasks": [{"title": "测", "role": "qa", "brief": "跑测试"}]},
