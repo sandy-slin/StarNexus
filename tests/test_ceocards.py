@@ -84,6 +84,13 @@ class TaskCardTest(unittest.TestCase):
         names = {n.get("name") for n in _walk(card)}
         self.assertTrue({ceocards.TASK_INPUT, ceocards.PROJ_SELECT, ceocards.BUDGET_SELECT} <= names)
 
+    def test_input_max_length_within_feishu_limit(self):
+        """真机 230099 / 11310：任何输入框 max_length > 1000，飞书拒整张卡。"""
+        d = ceocards.DraftStore().new("dm:ou_x", [])
+        for node in _walk(ceocards.build_task_card(d)):
+            if node.get("tag") == "input":
+                self.assertLessEqual(node.get("max_length", 0), 1000)
+
     def test_draft_scope_and_expiry(self):
         now = [1000.0]
         store = ceocards.DraftStore(now=lambda: now[0])

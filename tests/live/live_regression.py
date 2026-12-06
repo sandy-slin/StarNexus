@@ -693,32 +693,32 @@ def case_toolbar_codex(dm: str) -> tuple:
     return False, f"群上的按钮 {len(got)} 个，应有 {len(want)} 个"
 
 
-def _me() -> str:
-    d = lark("contact", "+get-user")
-    data = d.get("data") or {}
-    user = data.get("user") or data
-    return str(user.get("open_id") or "")
+def _service_groups():
+    """用服务自己的应用建群。lark-cli 的机器人是另一个应用，拿林森的 open_id 去建群会报
+    99992361「open_id cross app」（2026-12-06 实测），所以这里借服务的 GroupSetup。"""
+    import tomllib
+
+    sys.path.insert(0, os.path.join(HOME, "current"))
+    from bridge.fleet.groupsetup import GroupSetup
+
+    with open(os.path.join(HOME, "config.toml"), "rb") as fh:
+        cfg = tomllib.load(fh)
+    fs = cfg.get("feishu") or cfg
+    owner = next(iter(cfg.get("owner_open_ids") or fs.get("owner_open_ids") or []), "")
+    return GroupSetup(fs["app_id"], fs["app_secret"]), owner
 
 
 def _ceo_group(dm: str, name: str) -> tuple:
-    """机器人建一个群（主人是林森，机器人自己在群里），设成 CEO 群 → (chat_id, 失败原因)。
-
-    建群只能用机器人身份（飞书接口限制 tenant_access_token），所以这里不带 `--as user`。
-    """
-    owner = _me()
-    if not owner:
-        return "", "读不到自己的 open_id"
-    out = subprocess.run(["lark-cli", "im", "chats", "create", "--as", "bot", "--format", "json",
-                          "--data", json.dumps({"name": name, "owner_id": owner,
-                                                "chat_mode": "group", "chat_type": "private"})],
-                         capture_output=True, text=True, timeout=60)
+    """服务的机器人建一个群（林森当群主），设成 CEO 群 → (chat_id, 失败原因)。"""
     try:
-        d = json.loads(out.stdout or "{}")
-    except json.JSONDecodeError:
-        return "", f"建群返回看不懂：{out.stdout[:120]}{out.stderr[:120]}"
-    chat = str((d.get("data") or {}).get("chat_id") or "")
+        client, owner = _service_groups()
+    except Exception as exc:  # noqa: BLE001
+        return "", f"读不出服务的应用配置：{exc}"
+    if not owner:
+        return "", "config.toml 里没有 owner_open_ids"
+    chat, code, msg = client.create(name, owner)
     if not chat:
-        return "", f"建群失败：{str(d)[:160]}"
+        return "", f"建群失败 code={code} {msg}"
     time.sleep(4)
     if not send(chat, "/ceo 群"):
         return "", "发 /ceo 群失败"

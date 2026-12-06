@@ -27,7 +27,9 @@ TASK_INPUT = "ceo_task"
 FORM_NAME = "ceo_form"
 PROJ_SELECT = "ceo_proj"
 BUDGET_SELECT = "ceo_budget"
-MAX_TASK_CHARS = 2000
+# 🔴 2026-12-06 真机：飞书输入框 max_length 超过 1000 整张卡被拒（230099 / 11310「max_length exceed the
+# default max」），私聊里只剩一句兜底文字。和新建会话卡（nscard.MAX_PROMPT_CHARS）同一个上限。
+MAX_TASK_CHARS = 1000
 MAX_PROJECTS = 12
 DRAFT_TTL_SEC = 30 * 60
 ROW_RESULT_CHARS = 60
