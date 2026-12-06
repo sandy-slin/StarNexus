@@ -118,7 +118,7 @@ def memory_lines(text: str) -> list[str]   # 「记忆」段的条目
 |---|---|
 | 构造函数 | 新增可选参数 `roster=None`。为 None 或 `on_duty()` 为空 ⇒ 完全走原型逻辑（CH-42） |
 | `PLAN_SCHEMA` | 子任务加可选字段 `role`（岗位 id）；有 roster 时 `plan_prompt` 列出上岗岗位（id、名字、职责第一行、默认工具和模型） |
-| `_plan` | 每个子任务：`role` 不在上岗列表 ⇒ `roster.substitute()` 选同线第一个上岗岗位，没有则记「通用」并在分工消息里写明（CHA-04）；tool / model 为空时取岗位默认；项目不在岗位白名单（按最后一级目录名比）⇒ 用白名单第一个，**白名单和可用项目没交集 ⇒ 退成通用并写明**（B2） |
+| `_plan` | 每个子任务：`role` 不在上岗列表 ⇒ `roster.substitute()` 选同线第一个上岗岗位，没有则记「通用」并在分工消息里写明（CHA-04）；tool / model 为空时取岗位默认；项目不在岗位白名单（按最后一级目录名比）⇒ 用白名单第一个，**白名单和可用项目没交集 ⇒ 整个任务 fail closed，让董事长换允许的项目**（B2 + 第 2 波开发 f7053e0；不退成通用会话，那等于绕过白名单） |
 | 写审分离 | `_plan` 末尾：若同时有 `can` 含 `code` 的子任务和 `id == reviewer` 的子任务，且模型相同 ⇒ 评审改成另一族模型（Claude ↔ Codex 的默认模型）（CH-12） |
 | `_one` 第一轮指令 | 前面加 `roster.brief(role)`（CH-04、CH-07） |
 | `_one` 回来后 | `evidence.has_evidence` 记到 `sub["evidence"]`；`evidence.memory_lines` 写进 `roster.remember`（CH-08） |
