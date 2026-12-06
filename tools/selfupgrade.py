@@ -112,6 +112,10 @@ class Upgrader:
 
     def busy(self) -> str:
         """服务在干活 ⇒ 返回原因；空闲 ⇒ ""。"""
+        # CEO 任务在后台线程跑，不在 inflight.json 里（2026-12-06 真机打断过主人的任务）
+        active = deploy.ceo_active(self.home)
+        if active:
+            return "有 CEO 任务还没结束（" + "、".join(mid for mid, _ in active) + "）"
         try:
             with open(os.path.join(self.home, "inflight.json"), encoding="utf-8") as fh:
                 if json.load(fh):
