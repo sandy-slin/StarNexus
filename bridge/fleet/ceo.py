@@ -284,8 +284,11 @@ class Orchestrator:
                  timeout: Callable[[], float] = lambda: 600.0,
                  spawn: Optional[Callable[[Callable], Any]] = None,
                  now: Callable[[], float] = time.time,
-                 roster: Any = None) -> None:
+                 roster: Any = None, ui: Any = None) -> None:
         self.roster = roster  # 岗位注册表（roles.Roster）；None 或没人在岗 ⇒ 原型行为
+        # 卡片界面（2.0.0 前端，app.CeoUI）：board(m) / subtask_started(m, sub) / delivered(m)。
+        # None ⇒ 全是文字消息（原型行为）。每个钩子都兜住异常：卡片坏了不能拖垮任务。
+        self.ui = ui
         self._roster_warned: set = set()
         self.store = store
         self.brain = brain
@@ -349,6 +352,9 @@ class Orchestrator:
         text = str(text or "").strip()
         if not text or not self.is_ceo_chat(chat_id):
             return False
+        # 交付卡点了「退回」之后的那一句 = 同一个任务开新一轮（不是新任务）
+        if self.reopen(chat_id, text):
+            return True
         resume = None
         with self.store.lock:
             m = self.store.active(chat_id)
@@ -394,6 +400,7 @@ class Orchestrator:
                     self.control.stop(sub["tool"], sub["session_id"])
             except Exception:  # noqa: BLE001
                 logger.debug("停子任务失败", exc_info=True)
+        self._board(m)
         return f"🛑 已叫停：{short(m['goal'], 40)}。正在跑的子任务会尽量停下，之后的结果不再处理。"
 
     def resume(self, chat_id: str) -> str:
@@ -408,6 +415,7 @@ class Orchestrator:
             self._event(m, "继续")
             self.store.save()
             mid = m["id"]
+        self._board(m)
         self.spawn(lambda: self._safe_run(mid))
         return f"▶️ 接着做：{short(m['goal'], 40)}"
 
@@ -460,6 +468,64 @@ class Orchestrator:
     def _event(self, m: dict, what: str) -> None:
         m["updated_at"] = self.now()
         m["events"] = (m.get("events") or [])[-40:] + [[round(self.now()), what]]
+
+    def _ui(self, hook: str, *args: Any) -> bool:
+        """调卡片钩子。没有 ui / 钩子返回假 / 抛异常 ⇒ False（调用方退回文字）。"""
+        fn = getattr(self.ui, hook, None) if self.ui is not None else None
+        if fn is None:
+            return False
+        try:
+            return bool(fn(*args))
+        except Exception:  # noqa: BLE001
+            logger.warning("CEO 卡片钩子 %s 出错，退回文字", hook, exc_info=True)
+            return False
+
+    def _board(self, m: dict) -> bool:
+        return self._ui("board", m)
+
+    def _bother(self, m: dict, kind: str) -> None:
+        """CH-33：记一次打扰董事长（决策卡 / 问人）。"""
+        b = m.setdefault("bother", {"asks": 0})
+        b[kind] = int(b.get(kind, 0)) + 1
+
+    def decide(self, chat_id: str, mid: str, verdict: str) -> tuple:
+        """交付卡上的「通过」/「退回」→ (成没成, 给董事长的一句话)。"""
+        with self.store.lock:
+            m = self._get(mid)
+            if m is None or m.get("chat_id") != chat_id:
+                return False, "这个任务找不到了"
+            if m.get("state") != "done":
+                return False, "这个任务还没交付"
+            if m.get("verdict"):
+                return False, "这个任务已经处理过了"
+            m["verdict"] = "accept" if verdict == "accept" else "reject"
+            self._event(m, "董事长通过" if verdict == "accept" else "董事长退回")
+            self.store.save()
+        if verdict == "accept":
+            return True, "✅ 已通过，任务关闭。"
+        return True, "↩️ 已退回。在群里说一句要改什么，CEO 接着做。"
+
+    def reopen(self, chat_id: str, text: str) -> bool:
+        """退回之后，董事长在群里说的下一句：同一个任务开新一轮（CHA-12）。"""
+        with self.store.lock:
+            m = self.store.latest(chat_id)
+            if m is None or m.get("state") != "done" or m.get("verdict") != "reject":
+                return False
+            m["verdict"] = ""
+            m["human"].append(text)
+            m["state"] = "running"
+            m["report"] = ""
+            m["limit"] = m["round"] + int(m.get("rounds_cap") or MAX_ROUNDS)
+            for sub in m["subtasks"]:
+                if sub.get("state") in ("done", "failed") and sub.get("session_id"):
+                    sub["state"] = "pending"
+                    sub["next"] = f"董事长退回了，要求：{text}\n按这个要求改，完成后照旧交付（带证据）。"
+            self._event(m, "退回后开新一轮")
+            self.store.save()
+            mid = m["id"]
+        self.say(chat_id, "👌 收到，CEO 在这个任务里接着做。")
+        self.spawn(lambda: self._safe_run(mid))
+        return True
 
     def _get(self, mid: str) -> Optional[dict]:
         return self.store.missions.get(mid)
@@ -533,10 +599,13 @@ class Orchestrator:
                 with self.store.lock:
                     m["state"] = "waiting_human"
                     m["question"] = question
+                    self._bother(m, "asks")
                     self._event(m, "问董事长")
                     self.store.save()
-                self.say(chat, f"🙋 **需要你拍板**（CEO · 第 {m['round']} 轮）\n{summary}\n\n{question}\n\n"
-                               "直接在群里回一句就行；发「/ceo 停」叫停。")
+                self._board(m)
+                if not self._ui("ask", m, summary, question):
+                    self.say(chat, f"🙋 **需要你拍板**（CEO · 第 {m['round']} 轮）\n{summary}\n\n{question}\n\n"
+                                   "直接在群里回一句就行；发「/ceo 停」叫停。")
                 return
             if decision == "finish":
                 report = _clip(review.get("report") or summary, REPORT_CHARS)
@@ -545,8 +614,7 @@ class Orchestrator:
                     m["report"] = report
                     self._event(m, "交付")
                     self.store.save()
-                self.say(chat, f"🏁 **CEO 交付总结果**：{short(m['goal'], 60)}\n\n{report}\n\n"
-                               + self._roster(m))
+                self._deliver(m)
                 return
             followups = review.get("followups") or []
             picked = 0
@@ -574,9 +642,9 @@ class Orchestrator:
                     m["report"] = report
                     self._event(m, "交付")
                     self.store.save()
-                self.say(chat, f"🏁 **CEO 交付总结果**：{short(m['goal'], 60)}\n\n{report}\n\n"
-                               + self._roster(m))
+                self._deliver(m)
                 return
+            self._board(m)
             self.say(chat, f"🧭 **CEO 第 {m['round']} 轮复核**\n{summary}\n继续给 {picked} 个子任务追加指令。")
 
     def _plan(self, m: dict) -> bool:
@@ -662,7 +730,13 @@ class Orchestrator:
             lines.append(f"{sub['n']}. {sub['title']} → {self._who(sub)}")
         if notes:
             lines.append("调整：" + "；".join(notes))
-        self.say(chat, "\n".join(line for line in lines if line))
+        if self.ui is not None and self._board(m):
+            # 看板卡上已经有每个子任务一行，这里只说分工理由和调整
+            self.say(chat, "\n".join(x for x in [f"🧭 **CEO 分工**（{len(subs)} 个子任务）",
+                                                 _clip(plan.get("summary"), 800)] +
+                                       (["调整：" + "；".join(notes)] if notes else []) if x))
+        else:
+            self.say(chat, "\n".join(line for line in lines if line))
         return True
 
     def _separate_review(self, subs: list) -> str:
@@ -690,6 +764,7 @@ class Orchestrator:
             threads.append(t)
         with self.store.lock:
             self.store.save()
+        self._board(m)
         for t in threads:
             t.start()
         for t in threads:
@@ -733,6 +808,7 @@ class Orchestrator:
             sub.pop("pid", None)
             sub["turns"] += 1
             sub["next"] = ""
+            first_sid = not sub.get("session_id") and res is not None and getattr(res, "session_id", "")
             if res is not None and getattr(res, "session_id", ""):
                 sub["session_id"] = res.session_id
             if res is not None and getattr(res, "ok", False):
@@ -749,9 +825,24 @@ class Orchestrator:
             if lines and self.roster.remember(role.id, lines):
                 with self.store.lock:
                     self._event(m, f"{role.name} 记下 {len(lines)} 条经验")
+        if first_sid:
+            # 子任务会话第一次有了编号 ⇒ 给它建会话群（C1），结果贴进群里
+            self._ui("subtask_started", m, sub)
         if self._alive(m["id"]):
-            self.say(m["chat_id"], f"{self._icon(sub)} 子任务 {sub['n']}「{sub['title']}」（{self._who(sub)}）"
-                                   f"{'回来了' if sub['state'] == 'done' else '没做成'}：\n{_clip(sub['result'], 600)}")
+            self._board(m)
+            if self.ui is not None:
+                self._ui("subtask_returned", m, sub) or self.say(
+                    m["chat_id"], f"{self._icon(sub)} {sub['n']} 号「{sub['title']}」"
+                                  f"{'回来了' if sub['state'] == 'done' else '没做成'}，详情在它的群里。")
+            else:
+                self.say(m["chat_id"], f"{self._icon(sub)} 子任务 {sub['n']}「{sub['title']}」（{self._who(sub)}）"
+                                       f"{'回来了' if sub['state'] == 'done' else '没做成'}：\n{_clip(sub['result'], 600)}")
+
+    def _deliver(self, m: dict) -> None:
+        self._board(m)
+        if not self._ui("delivered", m):
+            self.say(m["chat_id"], f"🏁 **CEO 交付总结果**：{short(m['goal'], 60)}\n\n{m.get('report', '')}\n\n"
+                                   + self._roster(m))
 
     def _roster(self, m: dict) -> str:
         lines = ["参与的会话（在「会话」总览里都能找到，可以单独点进去接着聊）："]

@@ -762,7 +762,10 @@ def _late_minutes(create_time, now: float | None = None) -> int:
 STOP_REMIND_SEC = 600
 
 
-class Bridge:
+from .ceo_ui import CeoUIMixin  # noqa: E402 —— 董事长模式前端（2.0.0），只加不改
+
+
+class Bridge(CeoUIMixin):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.client = (
@@ -2393,6 +2396,9 @@ class Bridge:
                 return self._on_new_click(event, clicker, value)
             if value.get("act") == "nsc":
                 return self._on_ns_card_click(event, clicker, value)
+            # 董事长模式（2.0.0）：下任务卡、看板卡、交付卡。闸门：主人 + 白名单形状 + 服务端草稿 / 任务 id
+            if value.get("act") == "ceo":
+                return self._on_ceo_card_click(event, clicker, value)
             if value.get("act") == "mdl":
                 return self._on_model_click(event, clicker, value)
             if value.get("act") == "sp":
@@ -5087,7 +5093,18 @@ class Bridge:
             approval_dir=approval_dir,
             timeout=lambda: float(getattr(self.policy, "turn_timeout_sec", 600) or 600),
             roster=roster,
+            ui=self._build_ceo_ui(),
         )
+
+    def _build_ceo_ui(self):
+        """看板卡 / 子任务群 / 交付卡（2.0.0，改动点 C1、C3）。起不来 ⇒ None，CEO 照原样发文字。"""
+        try:
+            from .ceo_ui import CeoUI
+
+            return CeoUI(self)
+        except Exception:  # noqa: BLE001
+            logger.exception("CEO 卡片界面没起来，CEO 群里只发文字")
+            return None
 
     async def _handle_ceo_command(self, scope: str, chat_id: str, text: str) -> None:
         from .fleet.ceo import CEO_HELP, parse_command
@@ -5099,6 +5116,10 @@ class Bridge:
         action, arg = parse_command(text)
         in_group = str(scope or "").startswith("group:")
         if action == "help":
+            # 2.0.0：私聊里（菜单「🧭 CEO」就发这个）给下任务卡；CEO 群里 / 发「/ceo 帮助」照旧给说明
+            if not in_group and text.strip().lower() == "/ceo":
+                await asyncio.to_thread(self._send_ceo_task_card, scope, chat_id)
+                return
             self._say(chat_id, CEO_HELP)
             return
         if action == "mark":
