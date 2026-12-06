@@ -10,7 +10,7 @@
   │  菜单「🧭 CEO」、CEO 群、岗位群、子任务群、卡片回调
   ▼
 控制面  bridge/app.py（已有）
-  │  只在 3 处接线：/ceo 命令、CEO 群文字、CEO 卡片回调
+  │  接线见 2.5（5 处）；前端在 bridge/ceo_ui.py（mixin + CeoUI 钩子）
   ▼
 编排面  bridge/fleet/ceo.py（已有，扩展）
   │  Orchestrator：拆分 → 派发 → 复核 → 问人 → 交付
@@ -37,7 +37,6 @@ line: 研发
 on_duty: true
 tool: claude
 model: claude-sonnet-5-5
-review_model: ""
 projects: [remote_control]
 can: [test]
 asks: []
@@ -78,7 +77,9 @@ class Role:
 class Roster:
     def __init__(self, defs_dir: str, memory_dir: str): ...
     def load(self) -> list:           # 返回加载问题（文件名 + 原因），不抛
+    def all(self) -> list[Role]
     def on_duty(self) -> list[Role]
+    def substitute(self, rid: str) -> Optional[Role]   # 不在岗 ⇒ 同线第一个在岗的；没有 ⇒ None
     def get(self, rid: str) -> Optional[Role]
     def memory(self, rid: str, limit_chars: int = 3000) -> str   # MEMORY.md 最后 N 字
     def remember(self, rid: str, lines: list[str]) -> bool        # 追加带日期的条目
@@ -105,10 +106,11 @@ def has_evidence(text: str) -> bool
 def memory_lines(text: str) -> list[str]   # 「记忆」段的条目
 ```
 
-门禁规则（在 `Orchestrator._one` 子任务回来时判断）：
+门禁规则（**只在按岗位派活时生效**：子任务有 `role` 字段；在 `Orchestrator._one` 子任务回来时判断）：
 - 结果里 `has_evidence` 为假 ⇒ 子任务状态记 `done`，但加标记 `evidence=False`。
-- 复核 prompt 里写明哪些子任务缺证据；如果 CEO 选 `finish` 而还有缺证据的子任务，且还没到轮数上限 ⇒ 系统改成 `continue`，给缺证据的子任务追加「补证据」指令（每个子任务最多补一次）。
-- 到了上限仍缺 ⇒ 照常交付，交付里标「⚠️ 无证据」。
+- 复核 prompt 里写明哪些子任务缺证据；如果 CEO 选 `finish` 而还有缺证据的子任务 ⇒ 系统改成 `continue`，给缺证据的子任务追加「补证据」指令。**每个子任务最多补一次（`evidence_asked`），这一轮不受预算轮数限制**（快预算只有 1 轮也照样补，§10 Q7）。
+- 补过仍缺 ⇒ 照常交付，交付里标「⚠️ 无证据」。
+- 识别（5d770a3 收紧）：认 `Ran N tests` / `N passed` / `FAILED (` / 「N 条用例通过」、带提交上下文的 SHA、飞书文档链接、带目录的截图路径；证据段里的条目要有链接、路径或 `命令`。不认单独的 OK、「2 通过」、裸文件名、只有数字。
 
 ### 2.3 `Orchestrator` 的改动（`bridge/fleet/ceo.py`）
 
@@ -116,26 +118,37 @@ def memory_lines(text: str) -> list[str]   # 「记忆」段的条目
 |---|---|
 | 构造函数 | 新增可选参数 `roster=None`。为 None 或 `on_duty()` 为空 ⇒ 完全走原型逻辑（CH-42） |
 | `PLAN_SCHEMA` | 子任务加可选字段 `role`（岗位 id）；有 roster 时 `plan_prompt` 列出上岗岗位（id、名字、职责第一行、默认工具和模型） |
-| `_plan` | 每个子任务：`role` 不在上岗列表 ⇒ 选同线第一个上岗岗位，没有则记「通用」并在分工消息里写明（CHA-04）；tool / model 为空时取岗位默认；项目不在岗位白名单 ⇒ 用白名单第一个 |
+| `_plan` | 每个子任务：`role` 不在上岗列表 ⇒ `roster.substitute()` 选同线第一个上岗岗位，没有则记「通用」并在分工消息里写明（CHA-04）；tool / model 为空时取岗位默认；项目不在岗位白名单（按最后一级目录名比）⇒ 用白名单第一个，**白名单和可用项目没交集 ⇒ 退成通用并写明**（B2） |
 | 写审分离 | `_plan` 末尾：若同时有 `can` 含 `code` 的子任务和 `id == reviewer` 的子任务，且模型相同 ⇒ 评审改成另一族模型（Claude ↔ Codex 的默认模型）（CH-12） |
 | `_one` 第一轮指令 | 前面加 `roster.brief(role)`（CH-04、CH-07） |
 | `_one` 回来后 | `evidence.has_evidence` 记到 `sub["evidence"]`；`evidence.memory_lines` 写进 `roster.remember`（CH-08） |
 | `review_prompt` | 每个子任务多写「岗位」「证据：有 / 缺」；最后加一句门禁说明 |
 | `_run` 复核后 | 证据门禁（见 2.2） |
 | `_roster` / 分工消息 | 显示岗位名 |
-| 落盘 | 子任务新增 `role`、`role_name`、`evidence` 字段；任务新增 `budget`、`accept`（验收句列表）。旧数据缺这些字段时读成空（CH-41） |
+| 审批（CH-32） | 子任务停在审批钩子上（回复以 `WHY_DEFERRED` 结尾）⇒ 状态 `waiting_approval`，任务挂起成 `waiting_human` 不复核，调 `ui.approval`；`approved(tool, sid, ok, text)` 由 app 在批准后续跑那一轮调用，交回结果后接着复核；重启后 `resume` 把它改回 `pending` 重做那一步 |
+| 交付裁决 | `decide(chat, mid, accept/reject)`；退回后群里下一句 `reopen()` 在同一任务开新一轮 |
+| 落盘 | 子任务新增 `role`、`role_name`、`evidence`、`evidence_asked`、`group`（子任务群）、`approval_key`；任务新增 `budget`、`cap`、`rounds_cap`、`accept`（验收句，`accept_lines` 按董事长原话切句）、`verdict`、`board_msg`、`delivery_msg`、`bother`（打扰次数）。`limit` 的含义改成「到第几轮必须收尾」（退回 / 补证据会顺延）。旧数据缺这些字段时读成空（CH-41） |
 
-预算（CH-13）：`start(chat_id, goal, budget="balanced")`，`快 = 2`、`均衡 = 3`、`深入 = 4` 个子任务上限，轮数分别 1、2、3。原型的 `/ceo 任务` 没传预算 ⇒ 深入（4 个、3 轮），行为和原来一样。
+预算（CH-13）：`start(chat_id, goal, budget="")`，`快 = 2`、`均衡 = 3`、`深入 = 4` 个子任务上限，轮数分别 1、2、3。原型的 `/ceo 任务` 没传预算 ⇒ 深入（4 个、3 轮），行为和原来一样。
 
 ### 2.4 `bridge/fleet/ceocards.py`：CEO 卡片（2.0 后半）
 
 纯函数，输入任务字典，输出卡片 JSON 字符串，和 `statuscard.build_card` 一个风格：
 
-- `board_card(mission)`：看板卡。
-- `delivery_card(mission)`：交付卡，「通过」「退回」按钮的回调值 `{"ceo": "accept" | "reject", "mid": ...}`。
-- `decision_card(mission)`：2.1。
+- `build_task_card(draft)`：下任务卡（任务、项目、预算）。输入框 `max_length` ≤ 1000（飞书上限，超了整卡被拒 230099/11310）。
+- `build_board_card(mission, escape, links)`：看板卡，每个子任务一行（岗位、工具·模型、状态、进群），显示验收句。
+- `build_delivery_card(mission, escape, decided)`：交付卡，结论、验收句、每个子任务一行结果和证据、「通过」「退回」。
+- 决策卡：2.1。
 
-发送和原地刷新用 `replier.send_card` / `replier.patch_card`（阶段一已有）。卡片 message_id 记在任务里 `board_msg`，刷新时 patch。
+回调值统一 `{"act": "ceo", "op": go|cancel|accept|reject|stop|resume, "n": 草稿序号或任务 id}`。标题和正文都过 `escape`（脱敏）。
+
+发送和原地刷新用 `replier.send_card_id` / `replier.patch_card`（阶段一已有），置顶用 `group_client.pin`。看板卡 message_id 记在任务里 `board_msg`，刷新时 patch，patch 失败重发。
+
+### 2.4.1 `bridge/ceo_ui.py`：前端接线
+
+- `CeoUI`：Orchestrator 的卡片钩子 `board` / `subtask_started` / `subtask_returned` / `approval` / `ask` / `delivered`。都在 CEO 后台线程里同步调用；任何一步抛异常或返回 False，Orchestrator 退回原来的文字消息。
+- `CeoUIMixin`（挂在 `Bridge` 上）：下任务卡、`act=ceo` 点击、后台建 CEO 群开任务、`_ceo_subtask_group`（子任务会话群：`ensure_group` + 记确认 + 工具栏 + 状态卡；**建不成不退回主人私聊**）。
+- 和 `app.py` 双向引用：`ceo_ui` 在函数里 import `app` 的 `_redact_text` / `_CARD_TOASTS`，`app` 在模块级 import `CeoUIMixin`。
 
 ### 2.5 `app.py` 接线
 
@@ -143,19 +156,21 @@ def memory_lines(text: str) -> list[str]   # 「记忆」段的条目
 
 | 位置 | 改动 |
 |---|---|
-| `_build_ceo` | 建 `Roster(defs_dir=bridge/roles, memory_dir=home/roles)`，`load()` 的问题写日志，传给 `Orchestrator` |
-| 卡片回调 | 识别 `ceo` 键的点击，转给 `Orchestrator.on_click`（2.0 后半） |
-| 菜单 | 「🧭 CEO」入口（改动点 C2，同意后做） |
-| 子任务建群 | 子任务开会话后调用已有的 `chatbind.ensure_group`（改动点 C1，同意后做） |
+| `class Bridge(CeoUIMixin)` | 挂上前端 mixin |
+| `_build_ceo` | 建 `Roster`（`roles.load_default(home/roles)`），问题写日志；`ui=self._build_ceo_ui()`；都起不来 ⇒ None，原型行为 |
+| 卡片回调 | `act == "ceo"` ⇒ `_on_ceo_card_click`（闸门：主人 + 白名单形状 + 服务端草稿 / 任务归属） |
+| `/ceo` | 私聊里只发 `/ceo`（菜单「🧭 CEO」就发这个）⇒ 下任务卡；群里 / `/ceo 帮助` 照旧给说明 |
+| `_maybe_send_to_fleet` | 每一轮回来调 `ceo.approved(tool, sid, ok, text)`：是停在审批上的 CEO 子任务批准后续跑 ⇒ 交回 CEO（CH-32） |
+| 菜单 | `botmenu.MENU_TREE`「🖥 会话」加「🧭 CEO」，让出「📂 换项目」（C2，主人 12-06 同意） |
 
 ## 3. 数据
 
 | 文件 | 位置 | 内容 | 新 / 旧 |
 |---|---|---|---|
-| `bridge/roles/*.md` | 代码（Git） | 岗位定义 | 新 |
+| `bridge/roles/*.md` | 代码（Git） | 岗位定义；`_` 开头的文件（`_README.md`）不当岗位读。`tool` 写 opencode 目前会按 claude 派（CEO 只派 claude / codex） | 新 |
 | `roles/<id>/MEMORY.md` | 运行目录 | 岗位记忆 | 新 |
 | `ceo_missions.json` | 运行目录 | 任务（加字段，兼容旧数据） | 旧 |
-| `chat_binds.json` | 运行目录 | 子任务群绑定（复用，`mission_id`、`n` 两个附加字段） | 旧 |
+| `chat_binds.json` | 运行目录 | 子任务群绑定（复用，和普通会话群同一份记录；任务里的 `group` 字段反查） | 旧 |
 
 ## 4. 安全
 
