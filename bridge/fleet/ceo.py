@@ -180,7 +180,8 @@ class ClaudeBrain:
 
 def accept_lines(goal: str, limit: int = 6) -> list:
     """CH-11 / A1：验收句。先用董事长原话按句切（不改大脑 schema）；看板卡、交付卡、状态里显示。"""
-    text = re.sub(r"【[^】]*】", "", str(goal or ""))
+    # 2026-12-06 真机：下任务卡会在原话后面补一行「（项目：…）」，那是系统加的，不是董事长说的验收标准
+    text = re.sub(r"【[^】]*】|（项目：[^）]*）", "", str(goal or ""))
     parts = re.split(r"[。！？!?\n；;]+", text)
     out = []
     for p in parts:
@@ -520,7 +521,13 @@ class Orchestrator:
             return False
 
     def _board(self, m: dict) -> bool:
-        return self._ui("board", m)
+        had = m.get("board_msg")
+        ok = self._ui("board", m)
+        if m.get("board_msg") != had:
+            # 第一次发出（或重发）看板卡 ⇒ 消息 id 要落盘，重启后才能原地刷新那张置顶卡
+            with self.store.lock:
+                self.store.save()
+        return ok
 
     def _bother(self, m: dict, kind: str) -> None:
         """CH-33：记一次打扰董事长（决策卡 / 问人）。"""
@@ -969,7 +976,12 @@ class Orchestrator:
 
     def _deliver(self, m: dict) -> None:
         self._board(m)
-        if not self._ui("delivered", m):
+        delivered = self._ui("delivered", m)
+        # 2026-12-06 真机：ui 钩子把 board_msg / delivery_msg 写在任务上，但 store 在钩子之前就存过了 ⇒
+        # 重启后丢了消息 id（看板卡没法原地刷新、交付卡找不到）。钩子之后再存一次。
+        with self.store.lock:
+            self.store.save()
+        if not delivered:
             self.say(m["chat_id"], f"🏁 **CEO 交付总结果**：{short(m['goal'], 60)}\n\n{m.get('report', '')}\n\n"
                                    + self._roster(m))
 
