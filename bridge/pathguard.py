@@ -188,6 +188,9 @@ def _candidate_paths(command: str) -> list[str]:
         cleaned = token
         if "=" in token:
             cleaned = token.split("=", 1)[1]
+        # 2026-12-06 真机：Python 源码里的 `("/Users/LinSen",)` 分词成 `/Users/LinSen,` ⇒ 误判越界。
+        # 和 approval.HOOK_SOURCE 里那份同步改。
+        cleaned = cleaned.rstrip(",;)]}")
         if not cleaned:
             continue
         if _EXPANDS.search(cleaned):

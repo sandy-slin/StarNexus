@@ -144,6 +144,21 @@ class HookRunTest(unittest.TestCase):
                         'echo a/b | tr / _ > n.txt']:
             self.assertEqual(self.run_hook("Bash", {"command": command})[0], "allow", command)
 
+    def test_claude_trusted_path_with_trailing_comma_not_outside(self):
+        """2026-12-06 真机：Python 源码里的 `("<工作区>",)` 分词成 `<工作区>,` ⇒ 误判越界，卡死了 CEO 评审官。
+
+        临时目录在钩子眼里是系统路径（直接放过），测不出这个 bug ⇒ 工作区换成家目录下一个真实目录。
+        """
+        home_ws = tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix=".sn-hook-ws-")
+        self.addCleanup(lambda: os.rmdir(home_ws))
+        with open(os.path.join(self.dir, "workspaces.json"), "w", encoding="utf-8") as handle:
+            json.dump([home_ws], handle)
+        cmd = "python3 - <<'EOF'\np = dict(workspaces=(\"" + home_ws + "\",), default=\"" + home_ws + "\")\nEOF"
+        self.assertEqual(self.run_hook("Bash", {"command": cmd})[0], "allow")
+        # 真的越界照旧：逗号剥掉之后还是工作区外
+        target = os.path.expanduser("~/sn-hook-test-never-written.txt")
+        self.assertEqual(self.run_hook("Bash", {"command": f"echo hi > {target},"})[0], "defer")
+
     def test_claude_trusted_real_outside_write_still_deferred(self):
         # 临时目录算系统路径不查越界，这里用家目录下一个不存在的文件（不会真写，只判）
         target = os.path.expanduser("~/sn-hook-test-never-written.txt")

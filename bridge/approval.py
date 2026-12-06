@@ -827,6 +827,9 @@ def _candidate_paths(command: str) -> list[str]:
         cleaned = token
         if '=' in token:
             cleaned = token.split('=', 1)[1]
+        # 2026-12-06 真机：Python 源码里的 `("/Users/LinSen",)` 分词成 `/Users/LinSen,`，
+        # 带着逗号就不等于工作区根 ⇒ 判成越界、弹审批卡卡死了 CEO 评审官。路径结尾不会是这些标点。
+        cleaned = cleaned.rstrip(',;)]}')
         if not cleaned:
             continue
         if _EXPANDS.search(cleaned):
