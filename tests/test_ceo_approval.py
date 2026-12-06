@@ -138,6 +138,37 @@ class RecoverBoardTest(unittest.TestCase):
         self.assertEqual(seen, ["interrupted"])
 
 
+class PersistCardIdsTest(unittest.TestCase):
+    """2026-12-06 真机：看板卡 / 交付卡的消息 id 只在内存里，ceo_missions.json 里是空的 ⇒ 重启后刷不了看板卡。"""
+
+    def test_board_and_delivery_ids_saved(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "c.json")
+
+        class SavingUI:
+            def board(self, m):
+                m.setdefault("board_msg", "om_board")
+                return True
+
+            def delivered(self, m):
+                m["delivery_msg"] = "om_deliv"
+                return True
+
+        o = ceo.Orchestrator(ceo.MissionStore(path), FakeBrain(PLAN1, [{"summary": "好", "decision": "finish",
+                                                                         "report": "r"}]),
+                             FakeControl(), lambda *a: None, policy=lambda: SimpleNamespace(mode="trusted"),
+                             projects=lambda: [("rc", "/w/rc")], spawn=lambda fn: fn(), ui=SavingUI())
+        _, mid = o.start("oc", "做事")
+        reloaded = ceo.MissionStore(path).missions[mid]
+        self.assertEqual(reloaded.get("board_msg"), "om_board")
+        self.assertEqual(reloaded.get("delivery_msg"), "om_deliv")
+
+    def test_accept_lines_skip_system_project_note(self):
+        self.assertEqual(ceo.accept_lines("快速：跑一遍单测并报告\n（项目：~/work/remote_control）"),
+                         ["快速：跑一遍单测并报告"])
+
+
 class UIApprovalTest(unittest.TestCase):
     def test_cards_go_to_subtask_group_with_first_turn_scope(self):
         calls, said = [], []
