@@ -188,6 +188,11 @@ def _candidate_paths(command: str) -> list[str]:
         cleaned = token
         if "=" in token:
             cleaned = token.split("=", 1)[1]
+        # 2026-12-06 真机：Python 源码里的 `("/Users/LinSen",)` 分词成 `/Users/LinSen,` ⇒ 误判越界。
+        # 和 approval.HOOK_SOURCE 里那份同步改。
+        # 独立评审（12-06）：带展开的 token（`${HOME}`）不剥，剥了认不出是展开。和 approval.HOOK_SOURCE 同步。
+        if not _EXPANDS.search(cleaned):
+            cleaned = cleaned.rstrip(",;)]}")
         if not cleaned:
             continue
         if _EXPANDS.search(cleaned):

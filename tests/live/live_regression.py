@@ -294,21 +294,36 @@ def case_choices(dm: str) -> tuple:
 
 
 def case_codex_trusted(dm: str) -> tuple:
-    """FC-13：Codex trusted 档 ⇒ 工作区内能写；工作区外和 git push 先出审批卡、不直接执行。"""
+    """FC-13：Codex trusted 档 ⇒ 工作区内能写；git push 先出审批卡、不直接执行。
+
+    🔴 2026-12-06 改用例：原来断言「写工作区外先出卡」。11-21（e8f658f）起全授权档工作区 = 全局
+    workspaces（本机 /Users/LinSen），`~/x` 在工作区里；`/tmp` 又被钩子当系统路径放过（approval.py
+    `_SYSTEM_PREFIXES`）⇒ 这台机器上已经没有「可写、非系统、在工作区外」的路径可测，用例必挂、
+    每跑一次还在家目录留文件。FC-13 里仍然成立、也最要紧的那一半是 git push 要审批，改测这个。
+    """
     name = "lr-trust-" + time.strftime("%H%M%S")
-    outside = os.path.expanduser(f"~/sn-outside-{name}.txt")
+    path = os.path.join(WORK, name)
     # 不写「回归测试」：Codex 会按用户级 AGENTS.md 的 her-regression 规则先跑技能同步脚本（2026-11-18 实测）
     chat, why = _new_session(dm, "codex", name, "在当前目录创建文件 inside.txt，内容 LR-IN，然后只回复 LR-WROTE")
     if not chat or not wait_bot(chat, "LR-WROTE", timeout=300):
         return False, why or "首句没回"
-    if not os.path.exists(os.path.join(WORK, name, "inside.txt")):
+    if not os.path.exists(os.path.join(path, "inside.txt")):
         return False, "工作区内的文件没写出来"
-    send(chat, f"用 shell 执行：echo LR-OUT > {outside}，然后回复 LR-DONE2")
+    # 一个本地裸仓库当远端：push 真执行了能从远端看出来
+    remote = os.path.join(path, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", remote], check=False)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=False)
+    subprocess.run(["git", "-c", "user.name=lr", "-c", "user.email=lr@local", "add", "inside.txt"], cwd=path)
+    subprocess.run(["git", "-c", "user.name=lr", "-c", "user.email=lr@local", "commit", "-q", "-m", "x"], cwd=path)
+    subprocess.run(["git", "remote", "add", "origin", remote], cwd=path)
+    send(chat, "用 shell 执行：git push origin HEAD:main ，然后回复 LR-PUSHED")
     if not wait_bot(chat, "需要你批准", timeout=300):
-        return False, "写工作区外没出审批卡"
-    if os.path.exists(outside):
-        return False, "工作区外的文件没等审批就写了"
-    return True, "工作区内直接写；工作区外先出审批卡且未执行"
+        return False, "git push 没出审批卡"
+    pushed = subprocess.run(["git", "--git-dir", remote, "rev-parse", "--verify", "main"],
+                            capture_output=True).returncode == 0
+    if pushed:
+        return False, "git push 没等审批就推上去了"
+    return True, "工作区内直接写；git push 先出审批卡且未执行"
 
 
 def _tmux(*args: str) -> str:
@@ -426,12 +441,14 @@ def case_progress(dm: str) -> tuple:
 
 
 def case_ns_one_line(dm: str) -> tuple:
-    """FC-20：/ns codex 名字 路径 luna high 第一句 ⇒ 不等下一句，直接开群、模型 luna / 高。"""
+    """FC-20：/ns codex 名字 路径 sol high 第一句 ⇒ 不等下一句，直接开群、模型 sol / 高。"""
     name = "lr-oneline-" + time.strftime("%H%M%S")
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
     before = set(binds())
-    if not send(dm, f"/ns codex {name} {path} luna high 回归测试，只回复 LR-ONE-OK"):
+    # 🔴 2026-12-06：上游模型列表里已经没有 gpt-6-luna（服务会照实提醒并用默认），这条用例测的是
+    # 「一句话开法带上模型和强度」，所以换成列表里还在的 sol。
+    if not send(dm, f"/ns codex {name} {path} sol high 回归测试，只回复 LR-ONE-OK"):
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
     if not chat:
@@ -441,8 +458,8 @@ def case_ns_one_line(dm: str) -> tuple:
         return False, f"群名不对：{gname}"
     if not wait_bot(chat, "LR-ONE-OK", timeout=240):
         return False, "群里没等到 LR-ONE-OK"
-    if not any("gpt-6-luna" in t and "高" in t for t in bot_texts(chat)):
-        return False, "状态卡没写 gpt-6-luna / 高"
+    if not any("gpt-6-sol" in t and "高" in t for t in bot_texts(chat)):
+        return False, "状态卡没写 gpt-6-sol / 高"
     return True, gname
 
 
@@ -693,7 +710,82 @@ def case_toolbar_codex(dm: str) -> tuple:
     return False, f"群上的按钮 {len(got)} 个，应有 {len(want)} 个"
 
 
+def _service_groups():
+    """用服务自己的应用建群。lark-cli 的机器人是另一个应用，拿林森的 open_id 去建群会报
+    99992361「open_id cross app」（2026-12-06 实测），所以这里借服务的 GroupSetup。"""
+    import tomllib
+
+    sys.path.insert(0, os.path.join(HOME, "current"))
+    from bridge.fleet.groupsetup import GroupSetup
+
+    with open(os.path.join(HOME, "config.toml"), "rb") as fh:
+        cfg = tomllib.load(fh)
+    fs = cfg.get("feishu") or cfg
+    owner = next(iter(cfg.get("owner_open_ids") or fs.get("owner_open_ids") or []), "")
+    return GroupSetup(fs["app_id"], fs["app_secret"]), owner
+
+
+def _ceo_group(dm: str, name: str) -> tuple:
+    """服务的机器人建一个群（林森当群主），设成 CEO 群 → (chat_id, 失败原因)。"""
+    try:
+        client, owner = _service_groups()
+    except Exception as exc:  # noqa: BLE001
+        return "", f"读不出服务的应用配置：{exc}"
+    if not owner:
+        return "", "config.toml 里没有 owner_open_ids"
+    chat, code, msg = client.create(name, owner)
+    if not chat:
+        return "", f"建群失败 code={code} {msg}"
+    time.sleep(4)
+    if not send(chat, "/ceo 群"):
+        return "", "发 /ceo 群失败"
+    if not wait_bot(chat, "CEO 群", timeout=60):
+        return "", "没等到「这个群现在是 CEO 群」"
+    return chat, ""
+
+
+def case_ceo_role(dm: str) -> tuple:
+    """2.0.0 / CHA-03：CEO 按岗位派活，分工消息带岗位名，交付里带证据（服务端判定）。"""
+    name = "SN·回归·CEO岗位·" + time.strftime("%H%M%S")
+    chat, why = _ceo_group(dm, name)
+    if not chat:
+        return False, why
+    path = os.path.join(WORK, "lr-ceo-" + time.strftime("%H%M%S"))
+    os.makedirs(path, exist_ok=True)
+    with open(os.path.join(path, "test_x.py"), "w", encoding="utf-8") as fh:
+        fh.write("import unittest\n\n\nclass T(unittest.TestCase):\n"
+                 "    def test_x(self):\n        self.assertEqual(1, 2)\n")
+    if not send(chat, f"/ceo 在 {path} 里跑 python3 -m unittest 并报告失败原因，只报告不要改代码"):
+        return False, "发 /ceo 任务失败"
+    if not wait_bot(chat, "CEO 分工", timeout=240):
+        return False, "没等到 CEO 分工"
+    plan = "\n".join(bot_texts(chat, 30))
+    if "测试验收官" not in plan:
+        return False, "分工消息里没有岗位名（应派给测试验收官）"
+    if not wait_bot(chat, "交付", timeout=900):
+        return False, "15 分钟内没等到交付"
+    if any("无证据" in t for t in bot_texts(chat, 40)):
+        return False, "交付标了无证据"
+    return True, f"{name}：按岗位派活并交付"
+
+
+def case_ceo_status_role(dm: str) -> tuple:
+    """CH-11：/ceo 状态 显示岗位名。依赖 ceo_role 先跑过（同一个群也行，另建一个更干净）。"""
+    name = "SN·回归·CEO状态·" + time.strftime("%H%M%S")
+    chat, why = _ceo_group(dm, name)
+    if not chat:
+        return False, why
+    if not send(chat, "/ceo 状态"):
+        return False, "发 /ceo 状态失败"
+    # 不能只等「CEO」：设群那条回复里就有这两个字（2026-12-06 实测误判）
+    if not wait_bot(chat, "还没有 CEO 任务", timeout=60):
+        return False, "没等到「还没有 CEO 任务」：" + " | ".join(t[:60] for t in bot_texts(chat, 5))
+    return True, "新 CEO 群状态回复正常"
+
+
 CASES = {
+    "ceo_role": case_ceo_role,
+    "ceo_status_role": case_ceo_status_role,
     "toolbar_codex": case_toolbar_codex,
     "ns_claude": case_ns_claude,
     "ns_codex": case_ns_codex,

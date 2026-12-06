@@ -135,6 +135,27 @@ class BuildCeoTest(unittest.TestCase):
         self.assertIsNotNone(ceo)
         self.assertEqual(ceo.recover(), 0)
 
+    def test_builds_with_shipped_roster(self):
+        bridge = app_mod.Bridge.__new__(app_mod.Bridge)
+        bridge.fleet = SimpleNamespace(fleet=SimpleNamespace(adapter=lambda tool: None))
+        bridge._say = lambda chat_id, text: True
+        home = tempfile.mkdtemp()
+        ceo = bridge._build_ceo(home)
+        self.assertIsNotNone(ceo.roster)
+        self.assertEqual(len(ceo.roster.on_duty()), 14)  # 2026-12-06：14 个岗位全部上岗
+        self.assertEqual(ceo.roster.memory_dir, os.path.join(home, "roles"))
+
+    def test_builds_when_roster_breaks(self):
+        from unittest import mock
+
+        bridge = app_mod.Bridge.__new__(app_mod.Bridge)
+        bridge.fleet = SimpleNamespace(fleet=SimpleNamespace(adapter=lambda tool: None))
+        bridge._say = lambda chat_id, text: True
+        with mock.patch("bridge.fleet.roles.load_default", side_effect=RuntimeError("坏了")):
+            ceo = bridge._build_ceo(tempfile.mkdtemp())
+        self.assertIsNotNone(ceo)
+        self.assertIsNone(ceo.roster)
+
 
 if __name__ == "__main__":
     unittest.main()

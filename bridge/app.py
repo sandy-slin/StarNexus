@@ -762,7 +762,10 @@ def _late_minutes(create_time, now: float | None = None) -> int:
 STOP_REMIND_SEC = 600
 
 
-class Bridge:
+from .ceo_ui import CeoUIMixin  # noqa: E402 —— 董事长模式前端（2.0.0），只加不改
+
+
+class Bridge(CeoUIMixin):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.client = (
@@ -2393,6 +2396,9 @@ class Bridge:
                 return self._on_new_click(event, clicker, value)
             if value.get("act") == "nsc":
                 return self._on_ns_card_click(event, clicker, value)
+            # 董事长模式（2.0.0）：下任务卡、看板卡、交付卡。闸门：主人 + 白名单形状 + 服务端草稿 / 任务 id
+            if value.get("act") == "ceo":
+                return self._on_ceo_card_click(event, clicker, value)
             if value.get("act") == "mdl":
                 return self._on_model_click(event, clicker, value)
             if value.get("act") == "sp":
@@ -4033,6 +4039,13 @@ class Bridge:
         # 原来只有一句「下一句还会发给 X」，用户看完回复往上翻找不到自己在跟谁说。
         from .fleet.cards import TALKING_PREFIX, TALKING_SUFFIX
 
+        # CH-32：这是一个停在审批上的 CEO 子任务批准后续跑的那一轮 ⇒ 把结果交回 CEO，任务接着走
+        ceo = getattr(self, "ceo", None)
+        if ceo is not None:
+            try:
+                await asyncio.to_thread(ceo.approved, target.tool, target.id, bool(result.ok), result.text or "")
+            except Exception:  # noqa: BLE001
+                logger.exception("CEO 子任务批准后结果交回失败")
         outcome = ("回复" if result.ok else "已送达未回完" if result.delivered else "没送达")
         logger.info(
             "对话模式 结果=%s tool=%s 会话=%s 回复字数=%d 耗时=%.1fs 退出=%s 切走=%s",
@@ -5062,6 +5075,21 @@ class Bridge:
         def approval_dir(tool: str, key: str) -> str:
             return self._fleet_approval_dir(tool, key, self.policy) if tool in ("claude", "codex") else ""
 
+        # 专职岗位（docs/product/chairman-prd.md）：定义随代码在 bridge/roles/，记忆在运行目录 roles/。
+        # 加载不上 ⇒ roster 为空，CEO 照原型方式派活。
+        roster = None
+        try:
+            from .fleet.roles import load_default
+
+            roster, problems = load_default(os.path.join(home, "roles"))
+            for name, why in problems:
+                logger.warning("岗位没加载：%s（%s）", name, why)
+            logger.info("岗位：共 %d 个，在岗 %s", len(roster.all()),
+                        "、".join(r.name for r in roster.on_duty()) or "无")
+        except Exception:  # noqa: BLE001
+            logger.exception("岗位注册表没起来，CEO 按通用会话派活")
+            roster = None
+
         return Orchestrator(
             MissionStore(os.path.join(home, "ceo_missions.json")),
             ClaudeBrain(env=brain_env, settings=brain_settings),
@@ -5071,10 +5099,31 @@ class Bridge:
             projects=projects,
             approval_dir=approval_dir,
             timeout=lambda: float(getattr(self.policy, "turn_timeout_sec", 600) or 600),
+            roster=roster,
+            ui=self._build_ceo_ui(),
         )
 
-    async def _handle_ceo_command(self, scope: str, chat_id: str, text: str) -> None:
+    def _build_ceo_ui(self):
+        """看板卡 / 子任务群 / 交付卡（2.0.0，改动点 C1、C3）。起不来 ⇒ None，CEO 照原样发文字。"""
+        try:
+            from .ceo_ui import CeoUI
+
+            return CeoUI(self)
+        except Exception:  # noqa: BLE001
+            logger.exception("CEO 卡片界面没起来，CEO 群里只发文字")
+            return None
+
+    def _ceo_sender_ok(self, sender: str) -> bool:
+        """纵深防御（独立评审 12-06）：真正的闸门在 on_message（非主人消息进不了 _handle）。
+        调用方带了发送人就再认一次；没带（老调用路径）按原样放行，不改变现有行为。"""
+        return not sender or sender in (getattr(getattr(self, "settings", None), "owner_open_ids", None) or ())
+
+    async def _handle_ceo_command(self, scope: str, chat_id: str, text: str, sender: str = "") -> None:
         from .fleet.ceo import CEO_HELP, parse_command
+
+        if not self._ceo_sender_ok(sender):
+            logger.warning("CEO 命令 丢弃：不是主人 sender=%s", str(sender)[:12])
+            return
 
         ceo = getattr(self, "ceo", None)
         if ceo is None:
@@ -5083,6 +5132,10 @@ class Bridge:
         action, arg = parse_command(text)
         in_group = str(scope or "").startswith("group:")
         if action == "help":
+            # 2.0.0：私聊里（菜单「🧭 CEO」就发这个）给下任务卡；CEO 群里 / 发「/ceo 帮助」照旧给说明
+            if not in_group and text.strip().lower() == "/ceo":
+                await asyncio.to_thread(self._send_ceo_task_card, scope, chat_id)
+                return
             self._say(chat_id, CEO_HELP)
             return
         if action == "mark":
@@ -5115,7 +5168,10 @@ class Bridge:
         if not ok:
             self._say(chat_id, msg)
 
-    async def _maybe_ceo_text(self, scope: str, chat_id: str, text: str) -> bool:
+    async def _maybe_ceo_text(self, scope: str, chat_id: str, text: str, sender: str = "") -> bool:
+        if not self._ceo_sender_ok(sender):
+            logger.warning("CEO 群消息 丢弃：不是主人 sender=%s", str(sender)[:12])
+            return False
         ceo = getattr(self, "ceo", None)
         if ceo is None or not str(scope or "").startswith("group:"):
             return False
@@ -5737,9 +5793,18 @@ class Bridge:
         if perms is not None:
             perms.mark_feishu(tool, result.session_id)
         mp = getattr(self, "model_prefs", None)
+        model_warn = ""
         if mp is not None and (armed.get("model") or armed.get("effort")):
-            mp.set_session(tool, result.session_id, model=armed.get("model") or None,
-                           effort=armed.get("effort") or None)
+            saved = mp.set_session(tool, result.session_id, model=armed.get("model") or None,
+                                   effort=armed.get("effort") or None)
+            # 🔴 2026-12-06 真机（FC-20 / ns_one_line）：`/ns codex … luna high`，上游模型列表里已经没有
+            # gpt-6-luna ⇒ set_session 校验不过、悄悄返回 False，会话实际用了默认的 gpt-6-astra，
+            # 用户以为是 luna。改成照实说一句，让他知道实际用的是哪个。
+            if not saved and armed.get("model"):
+                eff = mp.effective(tool, result.session_id)
+                model_warn = (f"⚠️ 你指定的模型 {armed['model']} 这台电脑上的 {tool} 现在列表里没有，"
+                              f"这次用的是默认的 {eff.model or '工具默认'}。要换就点状态卡上的「🧠 模型」。")
+                logger.warning("新建会话 指定模型不在列表里 tool=%s model=%s", tool, armed["model"])
         if not hasattr(self, "_new_session_cwd"):
             self._new_session_cwd = {}
         self._new_session_cwd[result.session_id] = cwd
@@ -5765,6 +5830,8 @@ class Bridge:
             out["bound"] = group_bound
         target_scope = group_bound.scope if group_bound is not None else scope
         target_chat_id = group_bound.chat_id if group_bound is not None else chat_id
+        if model_warn:
+            self._say(target_chat_id, model_warn)
         target = control.set_pending(target_scope, tool, result.session_id)
         self._sync_talk_marker(target_scope)
         from .fleet.cards import TALKING_PREFIX, TALKING_SUFFIX

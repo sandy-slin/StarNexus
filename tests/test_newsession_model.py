@@ -160,6 +160,40 @@ class StartPassesModelTest(unittest.TestCase):
         bridge._open_session_group.assert_awaited_once_with("oc", "dm:x", "x", "codex", "s-new")
 
 
+class RejectedModelWarnsTest(unittest.TestCase):
+    """FC-20 真机（2026-12-06）：指定的模型不在列表里 ⇒ 不能悄悄换成默认，要照实说。"""
+
+    def run_with(self, saved):
+        bridge = make_bridge()
+        start = lambda tool, cwd, text, **kw: SimpleNamespace(ok=True, session_id="s-new", text="好的")  # noqa: E731
+        target = SimpleNamespace(label="Codex · repo", tool="codex", id="s-new")
+        bridge.fleet = SimpleNamespace(start=start, set_pending=lambda scope, tool, sid: target)
+        bridge._fleet_inflight = {}
+        bridge._paused = {}
+        bridge.reviewer = None
+        bridge.replier = SimpleNamespace(send=lambda chat_id, text: bridge.sent.append(text) or True)
+        bridge._grant_by_open_click = lambda *a: None
+        bridge._sync_talk_marker = lambda scope: None
+        bridge._send_buttons = lambda *a: None
+        bridge._talk_buttons = lambda *a: []
+        bridge._open_session_group = mock.AsyncMock(return_value=None)
+        said = []
+        bridge._say = lambda chat, text: said.append(text) or True
+        bridge.model_prefs = SimpleNamespace(set_session=lambda *a, **k: saved,
+                                             effective=lambda tool, sid="": SimpleNamespace(model="gpt-6-astra"))
+        bridge._newsession_state().arm("dm:x", "codex", "/tmp", "gpt-6-luna", "high")
+        with mock.patch.object(app_mod, "_FleetWaitCard", FakeWaitCard):
+            asyncio.run(bridge._maybe_start_new_session("dm:x", "oc", "你好"))
+        return said
+
+    def test_rejected_model_is_reported(self):
+        said = self.run_with(False)
+        self.assertTrue(any("gpt-6-luna" in t and "gpt-6-astra" in t for t in said), said)
+
+    def test_accepted_model_says_nothing_extra(self):
+        self.assertFalse(any("列表里没有" in t for t in self.run_with(True)))
+
+
 class FirstTurnNotRepushedTest(unittest.TestCase):
     def test_first_turn_marked_relayed_for_group_push(self):
         import time as _time

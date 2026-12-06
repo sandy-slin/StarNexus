@@ -33,6 +33,7 @@
 | 产品定义：完全控制 Claude / Codex | [`docs/product/full-control.md`](docs/product/full-control.md) | 新功能先对照能力矩阵和验收用例 FC-01~FC-20 |
 | 用户操作梳理（1.9.4） | [`docs/product/ux-review-1.9.4.md`](docs/product/ux-review-1.9.4.md) | 改菜单 / 卡片前先对照，入口要收敛不堆砌 |
 | 阶段二：董事长 / CEO | [`docs/product/ceo-design.md`](docs/product/ceo-design.md) | 只复用阶段一能力；按 2.0.0~2.3.0 拆版，验收 CEO-01~12 |
+| 董事长模式 2.x：专职岗位、证据门禁、CEO 卡片 | [`chairman-prd.md`](docs/product/chairman-prd.md)、[`chairman-architecture.md`](docs/product/chairman-architecture.md)、[`chairman-test-plan.md`](docs/product/chairman-test-plan.md)、[`bridge/roles/`](bridge/roles) | 改阶段一行为先进 PRD §9 改动点清单；岗位只改 md；交付要有证据；验收 CHA-01~16 |
 | 中途插话（一轮在跑时插一句） | [`docs/product/steering.md`](docs/product/steering.md) | **新接入的工具必须支持插话**（`tests/test_steer_required.py` 把关）；不支持就退回排队并明说；Codex App / codex 升级后先跑 `docs/research/steering-probes/codex_daemon_probe.py` |
 
 ## 代码变更后的最低门禁
