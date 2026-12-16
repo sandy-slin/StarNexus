@@ -3302,9 +3302,11 @@ class Bridge(CeoUIMixin):
         # 而那恰恰是最需要信息的时候。详情卡那边早有 `_pending_fallback` 做同一件事，总览漏了。
         # 用和卡片**同一个**函数（`cards.overview_pending_line`），不另拼一份 —— 两份会漂。
         items = view.running if live else view.sessions
-        lines = overview_fallback_lines([item for item in items if not tool or item.tool == tool], _redact_text)
-        lines = lines \
-            or [self._unread_headline(view, unread) if unread else "一个会话都没读到。"]
+        selected = [item for item in items if not tool or item.tool == tool]
+        lines = overview_fallback_lines(selected, _redact_text)
+        empty = ("这次没有已打开的会话。" if live else "这家目前没有会话。" if tool
+                 else "这次没有读到可显示的会话。")
+        lines = lines or ([self._unread_headline(view, unread)] if unread else [empty])
         fallback = "🖥 电脑上的会话\n" + "\n".join("· " + line for line in lines)
         if view.notes:
             fallback += "\n" + "\n".join("⚠️ " + _redact_text(n) for n in view.notes)
