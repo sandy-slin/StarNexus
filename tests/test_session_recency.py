@@ -140,6 +140,18 @@ class SessionRecencyTest(unittest.TestCase):
         self.assertEqual([item.id for item in result], [SID + 'a', SID])
         self.assertEqual(result[-1].status, 'running')
 
+    def test_suspended_running_claude_uses_started_at_not_wake_touch(self):
+        adapter = claude.ClaudeAdapter(home=str(self.root), procs=lambda: ProcTable())
+        live = claude._iso_to_epoch('2026-12-15T01:00:00Z')
+        touched = claude._iso_to_epoch('2026-12-16T01:00:00Z')
+        holders = [dict(pid=42, owner='terminal', status='idle', raw='idle', entrypoint='cli',
+                        rec=dict(startedAt=live * 1000, updatedAt=touched * 1000,
+                                 statusUpdatedAt=touched * 1000))]
+        with patch.object(adapter, '_jsonl_path', return_value=''), \
+                patch.object(adapter, '_running_title', return_value='Running Claude'):
+            session = adapter._running_session('session', holders, ProcTable())
+        self.assertEqual(session.updated_at, live)
+
     def test_rejects_invalid_navigation(self):
         valid = dict(act='fleet', op='more', tool='claude', page=1, live=False, snapshot='12345678')
         self.assertIsNotNone(cards.resolve_fleet_click(valid, []))

@@ -609,7 +609,7 @@ class ClaudeAdapter(Adapter):
         return ""
 
     def _recent_jsonls(self, want: int) -> list:
-        """所有项目目录下的 `<uuid>.jsonl`（只看一层，子 agent 在子目录里）按 mtime 倒序取 want 个。"""
+        """返回 Claude 文件活动时间初筛；最终会按会话消息时间重排。"""
         found = []
         for folder in self._project_dirs():
             try:
@@ -729,16 +729,13 @@ class ClaudeAdapter(Adapter):
         owner = next((o for o in ("terminal", "app", "unknown", "bridge") if o in present), "unknown")
         recs = [h["rec"] for h in items if h["rec"]]
         cwd = next((r.get("cwd") for r in recs if isinstance(r.get("cwd"), str) and r.get("cwd")), "")
-        updated = 0.0
-        for r in recs:
-            updated = max(updated, _ms_to_epoch(r.get("updatedAt")), _ms_to_epoch(r.get("statusUpdatedAt")))
+        start_updated = max((_ms_to_epoch(r.get("startedAt")) for r in recs), default=0.0)
         path = self._jsonl_path(sid, include_bridge=True)
         records = _read_tail(path, TITLE_TAIL_BYTES)[0] if path else []
         activity = _activity_at(records)
-        if status in ("running", "waiting"):
-            updated = max(activity, updated)
-        else:
-            updated = activity or updated
+        # Claude registry updatedAt/statusUpdatedAt 可能在系统唤醒时统一刷新；
+        # 对当前由活进程持有的会话，用真实对话活动，没读到时回退到启动时间。
+        updated = activity or start_updated or max((_ms_to_epoch(r.get("updatedAt")) for r in recs), default=0.0)
         if path and not updated:
             try:
                 updated = os.path.getmtime(path)
@@ -887,6 +884,7 @@ class ClaudeAdapter(Adapter):
         self.last_error = "；".join(e for e in errors if e)
         history.sort(key=lambda session: (-session.updated_at, session.id))
         out.extend(history[:history_budget])
+        out.sort(key=lambda session: (-session.updated_at, session.id))
         return out
 
     def _history_session(self, sid: str, path: str, mtime: float, meta: Optional[dict], policy: Any) -> Optional[Session]:
