@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from .model import ActionResult, Session, friendly_error, short_title
-from .scan import TOOL_LABELS, Fleet, Overview
+from .scan import TOOL_LABELS, Fleet, Overview, activity_key
 
 logger = logging.getLogger("feishu-bridge.fleet")
 
@@ -157,7 +157,7 @@ class FleetControl:
                             str(getattr(sess, "id", "") or ""), str(getattr(sess, "tool", "") or "")]).lower()
             if all(w in hay for w in words):
                 hits.append(sess)
-        hits.sort(key=lambda s: -float(getattr(s, "updated_at", 0) or 0))
+        hits.sort(key=activity_key)
         return hits[:limit]
 
     def known_keys(self) -> set:

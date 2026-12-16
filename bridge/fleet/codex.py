@@ -412,11 +412,14 @@ class CodexAdapter(Adapter):
                 clauses.append("coalesce(archived, 0) = 0")
             if "source" in cols and skip_subagents:
                 clauses.append("coalesce(source, '') not like '{%'")  # 子 agent 行先在 SQL 里筛一道
-            order = next((c for c in ("recency_at_ms", "updated_at_ms", "updated_at") if c in cols), "rowid")
+            timestamps = [f"coalesce({column}, 0)" for column in ("recency_at_ms", "updated_at_ms") if column in cols]
+            if "updated_at" in cols:
+                timestamps.append("coalesce(updated_at, 0) * 1000")
+            order = f"max(0, {', '.join(timestamps)})" if timestamps else "rowid"
             sql = f"select {', '.join(picked)} from threads"
             if clauses:
                 sql += " where " + " and ".join(f"({c})" for c in clauses)
-            sql += f" order by {order} desc"
+            sql += f" order by {order} desc, id"
             if limit > 0:
                 sql += f" limit {int(limit)}"
             rows = [dict(zip(picked, r)) for r in conn.execute(sql, params)]
@@ -639,12 +642,7 @@ class CodexAdapter(Adapter):
             if row.get(key):
                 title = short_title(row[key], 40)
                 break
-        updated = 0.0
-        for key in ("recency_at_ms", "updated_at_ms", "updated_at"):
-            if row.get(key):
-                updated = _epoch(row[key])
-                if updated:
-                    break
+        updated = max(_epoch(row.get(key)) for key in ("recency_at_ms", "updated_at_ms", "updated_at"))
         archived = bool(row.get("archived"))
         owner, pids, status = state if state else ("none", (), "idle")
         if owner == "app":

@@ -5,7 +5,7 @@
 
 回调只认 `{"act":"fleet","op":"open|send|go|stop|refresh|settle|unsettle","tool":...,"id":...}`、
 `{"act":"fleet","op":"snooze","tool":...,"id":...,"q":<16 位十六进制>}`（推送卡上「1 小时后再提醒」）、
-`{"act":"fleet","op":"more","tool":...}`（总览上展开一组，不带 id）和
+`{"act":"fleet","op":"more","tool":...}`（兼容旧卡；新卡另带 live、page、snapshot）和
 `{"act":"relay","op":"talk|no",...}`（进对话模式的那次确认），
 并且 (tool, id) 必须在**最近一次扫描结果**里出现过 —— 伪造的 id 进不来
 （`resolve_fleet_click` / `resolve_relay_click`）。
@@ -22,11 +22,10 @@ from typing import Any, Iterable, Optional
 from ..reply import FENCE, card_snippet, escape_card, inline_code
 from .actions import button_rows, detail_nav_rows, do_button, jump_callback_button
 from .model import TOOLS, Session, short_title
-from .scan import TOOL_LABELS, Overview
+from .scan import TOOL_LABELS, Overview, activity_key
 
 # `go`：详情卡上「接着聊」**已经跳进群**的那一下（按钮同时带 open_url，见 `build_detail_card` 的 group_link）。
 # 和 send 走同一条路，只是单聊里不再补「➡️ 进群说话」。
-# `more`：总览上「还有 N 个没列出来」那个按钮（第 28 轮）⇒ 原地换卡、把这一组全列出来。只带 tool，不带 id。
 # `settle` / `unsettle`：详情卡上「✓ 结束」和结束后那张卡上的「撤销」（第 33 轮，`fleet/settled.py`）。
 # `snooze`：「等你」推送卡上「1 小时后再提醒」（第 33 轮）。只有它可以多带一个 `q`（它在问什么的指纹）。
 OPS = ("open", "send", "go", "stop", "refresh", "more", "settle", "unsettle", "snooze", "remind")
@@ -35,12 +34,7 @@ RELAY_OPS = ("talk", "no")  # 进对话模式那张确认卡：确认 / 算了
 MAX_CARD_BYTES = 20 * 1024
 # 一张卡最多 200 个组件（飞书官方文档）。「全部列出来」那一组可能有几十行 ⇒ 字节之外还得数组件。
 MAX_CARD_COMPONENTS = 200
-# 折叠面板标题右边那个小箭头（主会话 2026-11-08 真发过、飞书接受的写法）
-PANEL_ICON = {"tag": "standard_icon", "token": "down-small-ccm_outlined", "size": "16px 16px"}
-# 总览一个工具最多列几行。瘦身后一行只剩「状态点 + 名字 + 多久前」（旧的一行还带工具名和
-# 项目名），同样的字节能多列几行 ⇒ 6 提到 8。再多手机上就要一直划了，而且更早的会话
-# 本来也不是他要找的（底下有「还有 N 个更早的没列出来」）。
-MAX_ROWS_PER_TOOL = 8
+PAGE_SIZE = 10
 MSG_PREVIEW_CHARS = 600  # 每条消息最多显示多少字（代码块按原样保留换行，所以比原来的 300 宽一点）
 MSG_PREVIEW_LINES = 16  # 再多行手机上一屏就满了
 _ID_MAX = 128
@@ -123,8 +117,7 @@ def display_label(sess: Session, seen_at: Optional[float] = None) -> str:
 
 
 def sort_for_overview(sessions: list, seen_at: Optional[float] = None) -> list:
-    """按 `DISPLAY_RANK` 排；同一档里保持原来的先后（扫描已经按活的在前、最近的在前排过）。"""
-    return sorted(sessions or (), key=lambda s: DISPLAY_RANK.get(display_status(s, seen_at), 9))
+    return sorted(sessions or (), key=activity_key)
 
 
 def _count_parts(sessions: list, seen_at: Optional[float], kinds=NEEDS_YOU, bold: bool = False,
@@ -221,6 +214,13 @@ def resolve_fleet_click(value: Any, known: Iterable[tuple]) -> Optional[dict]:
     if not isinstance(value, dict) or value.get("act") != "fleet":
         return None
     op = value.get("op")
+    if op == "more" and set(value) == {"act", "op", "tool", "live", "page", "snapshot"}:
+        tool, page, snapshot = value["tool"], value["page"], value["snapshot"]
+        if (tool not in ("", *TOOLS) or type(page) is not int or not 0 <= page < 10000
+                or type(value["live"]) is not bool or not isinstance(snapshot, str)
+                or len(snapshot) != 8 or any(char not in "0123456789abcdef" for char in snapshot)):
+            return None
+        return {"op": op, "tool": tool, "id": "", "page": page, "live": value["live"], "snapshot": snapshot}
     allowed = {"act", "op", "tool", "id"} | ({"q"} if op == "snooze" else set())
     if set(value) - allowed:
         return None
@@ -231,7 +231,6 @@ def resolve_fleet_click(value: Any, known: Iterable[tuple]) -> Optional[dict]:
                                and all(c in "0123456789abcdef" for c in sig)):
         return None
     if op == "more":
-        # 「展开这一组」：只认 act/op/tool 三个键、tool 必须是已知的那几家；带 id 的一律不认
         tool = value.get("tool")
         if set(value) != {"act", "op", "tool"} or not isinstance(tool, str) or tool not in TOOLS:
             return None
@@ -362,7 +361,6 @@ ROW_PROJECT_CELLS = 14
 # 它会被剪成「不知道…」（说了等于没说，还白占 6 格）。行里的项目名只是个提示 ⇒ 用短的。
 # 详情卡和文字兜底那条路不受影响，那边地方够，照旧用整句。
 ROW_NO_PROJECT = "项目不明"
-HEADING_PROJECT_CELLS = 24  # 分组标题里的项目名最多占几格
 # 名字撞车时补的短 id 长度。uuid 前 4 位撞车的概率可以忽略，撞了两行拿到同一个尾巴，
 # 也比两行一模一样强。
 DUP_ID_CHARS = 4
@@ -555,44 +553,6 @@ def dup_tags(sessions: list, names: list) -> list:
             for s, n in zip(sessions or (), names or ())]
 
 
-def main_project(sessions: list) -> str:
-    """列出来的这几行里最多的那个项目。标题和行里**必须用同一份答案** ⇒ 只有这一个实现。"""
-    projects = [project_of(s.cwd) for s in sessions or ()]
-    if not projects:
-        return ""
-    # 并列最多时取先出现的那个（`set` 的顺序不稳，不能直接拿它决定显示什么）
-    return max(sorted(set(projects), key=projects.index), key=projects.count)
-
-
-def group_heading(tool: str, items: list, shown: list, clean=None, brand: str = "") -> str:
-    """分组标题：把一组里**一样的那几样**（工具名、项目）提到这里来。
-
-    例 `🤖 **Claude** · carher-admin（6 个）`。一个工具跨几个项目时写成
-    `carher-admin 等 3 个项目` —— 不再按项目切一层：切完「在跑的排最前」就被打散了，
-    而标题行还会多出好几行。跟标题不是同一个项目的行，自己带项目名（见 `row_label`）。
-
-    🔴 「等 N 个项目」只数**列出来的那几行**（2026-11-05 体验审查）：原来数的是 `items`
-    全部，于是 8 行全在 carher-admin、更早的 6 个在别处时，标题写「等 7 个项目」而
-    屏幕上一个别的项目都看不见。这句话的作用是解释「为什么有的行后面带项目名」——
-    数没显示的行等于凭空制造一个找不到出处的数字。没列出来的那些有「还有 N 个更早的」兜着。
-    """
-    clean = clean or (lambda s: s)
-    label = TOOL_LABELS.get(tool, tool)
-    rows = shown or items
-    main = main_project(rows)
-    # 借鉴官方 20261123 第 36 轮：有这一家的品牌图标（`brand` = img_key，画在面板标题的 icon 上，
-    # 见 `_panel`）⇒ 不再写 🤖；拿不到图标照旧写 🤖。
-    bits = [f"**{escape_card(label)}**" if brand else f"🤖 **{escape_card(label)}**"]
-    text = clip_cells(_safe_clean(clean, main), HEADING_PROJECT_CELLS) if main else ""
-    if text:  # 脱敏失败 ⇒ 空串 ⇒ 不写项目，别留一个「 · （1 个）」
-        kinds = len({project_of(s.cwd) for s in rows})
-        if kinds > 1:
-            text += f" 等 {kinds} 个项目"
-        # 先剪再转义：反过来会把 `&#60;` 这种实体剪成半截
-        bits.append(escape_card(text))
-    return SEP.join(bits) + f"（{len(items)} 个）"
-
-
 def _live(sess: Session) -> bool:
     return bool(sess.pids) or sess.status in ("running", "waiting")
 
@@ -628,7 +588,7 @@ def overview_fallback_lines(sessions: list, clean=None, seen_at: Optional[float]
                             limit: int = 12) -> list:
     """卡片发不出去时那条纯文字消息的行（给 app.py 的 `_fleet_overview` 用）。
 
-    和卡片同一套：按 `DISPLAY_RANK` 排、状态**写成字**（`row_label` 的独立样子，底下没有图例）、
+    和卡片同一套：按最近活动倒序、状态**写成字**（`row_label` 的独立样子，底下没有图例）、
     等你的紧跟一句它在问什么（`overview_pending_line`）。标题先整段脱敏再截断（`_cleaned`）。
     """
     clean = clean or (lambda s: s)
@@ -640,24 +600,6 @@ def overview_fallback_lines(sessions: list, clean=None, seen_at: Optional[float]
         if asking:
             lines.append("  " + asking)
     return lines
-
-
-def _hidden_extra(hidden: list, seen_at: Optional[float], short: bool = False) -> list:
-    """藏起来的那几个里要他管的：「2 个等你批准」「1 个出错了」…（不带点，按优先级）。"""
-    return _count_parts(hidden, seen_at, with_dot=False, words=_SHORT_WORDS if short else None)
-
-
-def hidden_rows_note(hidden: list, seen_at: Optional[float] = None) -> str:
-    """「还有 N 个没列出来」—— 🔴 要照实说里面有什么，别一律叫「更早的」。
-
-    原来写死「还有 11 个更早的没列出来」，实测那 11 个里有 2 个在跑、2 个在等你
-    （2026-11-06 UX 侦察）。现在「等你」已经排到最前，一般不会被藏；但组里「等你」多于
-    一屏能列的行数时，照样可能有藏着的 —— 那时这一句必须点名。
-    """
-    extra = _hidden_extra(hidden, seen_at)
-    if extra:
-        return f"⚠️ 还有 {len(hidden)} 个没列出来（其中 {'，'.join(extra)}），在电脑上看"
-    return f"还有 {len(hidden)} 个更早的没列出来"
 
 
 def status_legend(sessions: list, seen_at: Optional[float] = None) -> str:
@@ -767,15 +709,6 @@ def _fits(blob: str) -> bool:
         return False
 
 
-def _fit(build, rows: int) -> str:
-    """超了 20KB（或组件太多）就少放几行，直到放得下。"""
-    blob = build(rows)
-    while not _fits(blob) and rows > 1:
-        rows -= 1
-        blob = build(rows)
-    return blob
-
-
 def _cleaned(sess: Session, clean) -> Session:
     """标题先整段脱敏，再交给截断逻辑。Session 是 frozen 的 ⇒ 复制一份。"""
     import dataclasses
@@ -784,36 +717,6 @@ def _cleaned(sess: Session, clean) -> Session:
         return dataclasses.replace(sess, title=clean(sess.title or ""))
     except Exception:  # noqa: BLE001 —— 脱敏失败宁可不显示标题
         return dataclasses.replace(sess, title="")
-
-
-def _busy(sess: Session, seen_at: Optional[float] = None) -> bool:
-    """这一组要不要默认展开：等你批准 / 等你回答 / 出错了 / 在跑 / 跑完没看 ⇒ 展开；
-    闲着 / 挂起 / 看不出 ⇒ 收起（第 28 轮用户原话；第 32 轮加了后三种）。"""
-    return display_status(sess, seen_at) in NEEDS_YOU
-
-
-_ALL_SAME = {"idle": "都闲着", "stopped": "都挂起了", "unknown": "都看不出在干什么"}
-
-
-def group_summary(items: list, seen_at: Optional[float] = None) -> str:
-    """折叠面板标题末尾那一截：收起时一眼看出这组要不要管。
-
-    有要他管的 ⇒ 照实点数（按 `DISPLAY_RANK`，同 `overview_headline`）；
-    一个都没有 ⇒「都闲着」「都挂起了」，混着几种 ⇒「没有在跑的」。数的是**整组**，不只是列出来的那几行。
-    """
-    parts = _count_parts(items, seen_at)
-    if parts:
-        return "，".join(parts)
-    kinds = {display_status(s, seen_at) for s in items}
-    if len(kinds) == 1:
-        return _ALL_SAME.get(next(iter(kinds)), "没有在跑的")
-    return "没有在跑的"
-
-
-def panel_title(tool: str, items: list, shown: list, clean=None, seen_at: Optional[float] = None,
-                brand: str = "") -> str:
-    """例「🤖 **Claude** · carher-admin（6 个）· 🟢 1 个在跑」。前半截就是原来的 `group_heading`。"""
-    return f"{group_heading(tool, items, shown, clean, brand)}· {group_summary(items, seen_at)}"
 
 
 def _brand_key(tool: str) -> str:
@@ -826,84 +729,17 @@ def _brand_key(tool: str) -> str:
         return ""
 
 
-def more_button_label(hidden: list, seen_at: Optional[float] = None) -> str:
-    """「还有 N 个没列出来」那个按钮（第 28 轮：原来是一句死字，点了没用）。藏着要他管的照样点名。"""
-    extra = _hidden_extra(hidden, seen_at, short=True)
-    # 🔴 按钮上的字手机竖屏一行放得下（≤ 48 格）：藏着要他管的那种写短一点（「其中」「没列出来」省掉），
-    # 还超就从优先级低的那头一截截丢 —— 「点开看全部」不能被剪掉，那是这个按钮是干什么的。
-    if extra:
-        for n in range(len(extra), 0, -1):
-            bits = extra[:n]
-            label = f"⚠️ 还有 {len(hidden)} 个（{'，'.join(bits)}），点开看全部"
-            if display_width(label) <= OVERVIEW_ROW_CELLS:
-                return label
-        return f"⚠️ 还有 {len(hidden)} 个，点开看全部"
-    return f"还有 {len(hidden)} 个更早的没列出来，点开看全部"
-
-
-def overflow_note(hidden: list, seen_at: Optional[float] = None) -> str:
-    """点了「看全部」之后**还是**放不下的那几个（卡片 20KB / 200 个组件）。这里只能叫他回电脑上看。"""
-    extra = _hidden_extra(hidden, seen_at)
-    what = f"（其中 {'，'.join(extra)}）" if extra else ""
-    return f"{'⚠️ ' if extra else ''}还有 {len(hidden)} 个这张卡放不下{what}，在电脑上看"
-
-
-def _panel(title: str, expanded: bool, elements: list, brand: str = "") -> dict:
-    """折叠面板：客户端本地展开 / 收起，不走回调（字段照主会话 2026-11-08 真发通过的那张）。
-
-    `brand`（借鉴官方 20261123 第 36 轮）= 这一家品牌图标的 img_key ⇒ 放在**标题 markdown 自己的
-    `icon`**（前缀图标，`custom_icon`）。header 的 `icon` 已经是右边的展开箭头，一个 header 只有
-    一个 icon 位。官方 2026-11-16 真发：这种写法飞书接受（code=0）。
-    """
-    head = {"tag": "markdown", "content": title}
-    if brand:
-        head["icon"] = {"tag": "custom_icon", "img_key": brand}
-    return {
-        "tag": "collapsible_panel",
-        "expanded": bool(expanded),
-        "header": {
-            "title": head,
-            "width": "fill",
-            "vertical_align": "center",
-            "icon": dict(PANEL_ICON),
-            "icon_position": "right",
-            "icon_expanded_angle": -180,
-        },
-        "vertical_spacing": "8px",
-        "elements": elements,
-    }
-
-
 def build_overview_card(view: Overview, redact=None, expand: str = "",
                         seen_at: Any = _AUTO, viewer: str = OWNER_VIEWER, settled: Any = _AUTO,
-                        row_button: Any = None) -> str:
-    """总览：按工具分组，一行一个会话（点一行进详情），最后是读失败的说明 + 刷新。
-
-    用户原话「文字太多 手机上显示不全」⇒ 一组里**一样的那几样**（工具名、项目）在
-    分组标题上说一次，行里只留状态点 + 会话名 + 多久前（`row_label` / `group_heading`）。
-
-    第 28 轮：每组是一个**折叠面板**。有在跑 / 等你的 ⇒ 默认展开；全闲着 ⇒ 收起，标题上写清
-    「（5 个）· 都闲着」。每组最多列 `MAX_ROWS_PER_TOOL` 行，多出来的是一个「点开看全部」按钮
-    （op=more）⇒ 回调原地换成 `expand=<那个工具>` 的这张卡：那一组展开、全列出来，别的组照旧。
-    全列出来超 20KB / 200 个组件时少放几行，最后一句写清「还有 N 个放不下，在电脑上看」。
-
-    第 32 轮：状态按 `display_status` 分得更细（等你批准 / 等你回答 / 出错了 / 跑完没看），
-    每组按 `DISPLAY_RANK` 重排。`seen_at` = 上一次给这个人发总览卡的时间（`OVERVIEW_SEEN.before`）；
-    不传 ⇒ 自己查 `OVERVIEW_SEEN`（`viewer` 名下、早于这次扫描的那一次），造完普通卡就把这次记上；
-    「看全部」（`expand`）用的是同一次扫描，只查不记。显式传 None ⇒ 不判「跑完没看」，也不记。
-
-    🔴 记的是「造好了这张卡」不是「飞书说发到了」：卡片发不出去时 app.py 会退成文字，
-    那条文字里同样是这些会话，他照样看到了。
-
-    第 33 轮：主人点过「✓ 结束」的会话不列（`settled`，默认 `fleet.settled.active()`；显式 None ⇒ 不藏）。
-    有新动静的自己回来（`SettledStore.split` 顺手删掉它的记录）。底部写一句「已结束 N 个」。
-    """
-    record = seen_at is _AUTO and not expand
+                        row_button: Any = None, *, page: int = 0, live: bool = False,
+                        snapshot: str = "00000000", gone: int = 0) -> str:
+    """跨工具按活动时间倒序。首屏和翻页使用同样的排序、过滤和行按钮。"""
+    record = seen_at is _AUTO and not expand and not page and not live
     if seen_at is _AUTO:
         seen_at = OVERVIEW_SEEN.before(viewer, getattr(view, "at", 0) or None)
-    view, gone = _drop_settled(view, settled)
+    view, hidden = _drop_settled(view, settled)
     try:
-        return _build_overview_card(view, redact, expand, seen_at, gone, row_button)
+        return _build_overview_card(view, redact, expand, seen_at, gone + hidden, row_button, page, live, snapshot)
     finally:
         if record:
             OVERVIEW_SEEN.mark(viewer, getattr(view, "at", 0))
@@ -934,87 +770,85 @@ def _drop_settled(view: Overview, settled: Any) -> tuple:
         return view, 0
 
 
-def _build_overview_card(view: Overview, redact, expand: str, seen_at: Optional[float],
-                         gone: int = 0, row_button: Any = None) -> str:
-    clean = redact or (lambda s: s)
-    groups = {tool: sort_for_overview(items, seen_at) for tool, items in view.by_tool().items()}
-    expand = expand if expand in TOOLS and groups.get(expand) else ""
+def _build_overview_card(view, redact, expand, seen_at, gone, row_button, page, live, snapshot):
+    clean = redact or (lambda text: text)
+    sessions = sort_for_overview(view.sessions)
+    by_tool = [item for item in sessions if not expand or item.tool == expand]
+    opened = [item for item in by_tool if _live(item)]
+    items = opened if live else by_tool
+    pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(max(0, page), pages - 1)
+    start = page * PAGE_SIZE
+    shown = [_cleaned(item, clean) for item in items[start:start + PAGE_SIZE]]
 
-    def build(rows: int, wide: int) -> str:
-        """`rows`：普通组列几行；`wide`：被展开的那一组列几行。"""
-        elements: list = []
-        elements.append(_md(overview_headline(view.sessions, seen_at) + "点一行看最近几条、接着聊或停下。"))
-        if not view.sessions and not gone:
-            elements.append(_md("一个会话都没读到。", small=True))
-        for tool in TOOLS:
-            items = groups.get(tool) or []
-            if not items:
-                continue
-            opened = tool == expand
-            cap = wide if opened else rows
-            shown = [_cleaned(s, clean) for s in items[:cap]]
-            main = main_project(shown)
-            tags = dup_tags(shown, row_names(shown, main, seen_at))
-            inner: list = []
-            for sess, tag in zip(shown, tags):
-                label = row_label(sess, shared_project=main, with_tool=False, dup_tag=tag, seen_at=seen_at)
-                # 🔴 只有「等你」的那几行用醒目的主按钮。原来是「有进程或在跑」就主按钮
-                # ⇒ 终端里闲着的会话也是蓝的，一屏全蓝，等于没有重点（2026-11-06 UX 侦察）。
-                urgent = display_status(sess, seen_at) in _URGENT
-                # 产品定义 §5.7 / FC-03：点会话 = 有群直接进群、没群就建群（`row_button` 由 app 按单聊给）
-                direct = None
-                if row_button is not None:
-                    try:
-                        direct = row_button(sess, label, urgent)
-                    except Exception:  # noqa: BLE001 —— 造不出直达按钮就退回看详情
-                        direct = None
-                inner.append(direct or _button(label, fleet_value("open", tool, sess.id), primary=urgent))
-                # 「等你」⇒ 紧跟一句它在问什么，省掉「点进详情才看得见」那一下（第 17 轮）。
-                # 🔴 必须紧跟在**它自己**那个按钮后面：上下两行都在等你时才分得清谁问的。
-                asked = overview_pending_line(sess, clean)
-                if asked:
-                    inner.append(_md(asked, small=True))
-            hidden = items[cap:]
-            if hidden and opened:
-                # 已经是「看全部」了还放不下 ⇒ 再给一个按钮也只是同一张卡，照实叫他回电脑上看
-                inner.append(_md(overflow_note(hidden, seen_at), small=True))
-            elif hidden:
-                inner.append(_button(more_button_label(hidden, seen_at), fleet_value("more", tool)))
-            # 🔴 展开与否看**整组**（不只是列出来的那几行）：藏着的那几个要他管，也得展开让他看见那个按钮
-            expanded = opened or any(_busy(s, seen_at) for s in items)
-            brand = _brand_key(tool)
-            elements.append(_panel(panel_title(tool, items, shown, clean, seen_at, brand), expanded, inner, brand))
-        legend = status_legend(view.sessions, seen_at)
-        if legend:
-            elements.append(_md(legend, small=True))
-        if gone:
-            elements.append(_md(SETTLED_NOTE.format(n=gone), small=True))
-        if view.notes:
-            elements.append({"tag": "hr"})
-            elements.append(_md("\n".join(
-                "⚠️ " + escape_card(short_title(_safe_clean(clean, n), NOTE_CHARS), keep_format=True)
-                for n in view.notes[:6]), small=True))
-        elements.append(_row([_button("🔄 刷新", fleet_value("refresh")), do_button("newsession")]))
-        return _card("🖥 电脑上的会话", "blue", elements)
+    def nav(label, tool=expand, only_open=live, index=0, selected=False):
+        value = dict(fleet_value("more"), tool=tool, live=only_open, page=index, snapshot=snapshot)
+        return _button(label, value, primary=selected)
 
-    if not expand:
-        return _fit(lambda rows: build(rows, rows), MAX_ROWS_PER_TOOL)
-    # 展开的那一组：别的组照普通卡的样子放（普通卡放得下几行就几行），剩下的地方全给这一组。
-    base = MAX_ROWS_PER_TOOL
-    while base > 1 and not _fits(build(base, base)):
-        base -= 1
-    if not _fits(build(base, base)):
-        return build(base, base)  # 一行都放不下（只有极端的超长说明才会）⇒ 和普通卡同样的结局
-    total = len(groups.get(expand) or [])
-    # 二分：这一组最多能放几行（行数越多越大，单调）
-    lo, hi = min(base, total), total
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _fits(build(base, mid)):
-            lo = mid
-        else:
-            hi = mid - 1
-    return build(base, lo)
+    title = TOOL_LABELS.get(expand, "全部工具")
+    scope = "已打开" if live else "全部会话"
+    elements = [_md(f"**{title} · {scope}（{len(items)}）** · 最近活动优先")]
+    filters = []
+    for tool in TOOLS:
+        if not any(item.tool == tool for item in sessions):
+            continue
+        button = nav(TOOL_LABELS[tool], tool, selected=tool == expand)
+        brand = _brand_key(tool)
+        if brand:
+            button["icon"] = {"tag": "custom_icon", "img_key": brand}
+        filters.append(button)
+    if filters:
+        elements.append(_row(filters))
+    choices = [nav("含历史" if live else f"只看已打开 ({len(opened)})", only_open=not live)]
+    if expand:
+        choices.insert(0, nav("全部工具", ""))
+    elements.append(_row(choices))
+    if items:
+        headline = overview_headline(items, seen_at) if opened else ""
+        elements.append(_md(headline + f" 第 {page + 1}/{pages} 页", small=True))
+    else:
+        elements.append(_md("暂未读到已打开的会话。" if live else "一个会话都没读到。"))
+    prefixes = ["" if expand else TOOL_LABELS[item.tool] + SEP for item in shown]
+    widths = [OVERVIEW_ROW_CELLS - display_width(prefix) for prefix in prefixes]
+    names = [_row_parts(item, "", "", cells=width, seen_at=seen_at)[1] for item, width in zip(shown, widths)]
+    tags = dup_tags(shown, names)
+    for item, tag, prefix, width in zip(shown, tags, prefixes, widths):
+        label = prefix + row_label(item, with_tool=False, dup_tag=tag, seen_at=seen_at,
+                                   cells=width)
+        urgent = display_status(item, seen_at) in _URGENT
+        direct = None
+        if row_button is not None:
+            try:
+                direct = row_button(item, label, urgent)
+            except Exception:
+                pass
+        elements.append(direct or _button(label, fleet_value("open", item.tool, item.id), primary=urgent))
+        asked = overview_pending_line(item, clean)
+        if asked:
+            elements.append(_md(asked, small=True))
+    navigation = []
+    if page:
+        navigation.append(nav("上一页", index=page - 1))
+    if page + 1 < pages:
+        navigation.append(nav("下一页", index=page + 1))
+    if navigation:
+        elements.append(_row(navigation))
+    legend = status_legend(shown, seen_at)
+    if legend:
+        elements.append(_md(legend, small=True))
+    if gone:
+        elements.append(_md(SETTLED_NOTE.format(n=gone), small=True))
+    if view.notes:
+        elements.append(_md("\n".join("⚠️ " + escape_card(short_title(_safe_clean(clean, note), NOTE_CHARS),
+                                                       keep_format=True) for note in view.notes[:6]), small=True))
+    elements.append(_row([_button("🔄 刷新", fleet_value("refresh")), do_button("newsession")]))
+    card = _card("🖥 电脑上的会话", "blue", elements)
+    if not _fits(card):
+        elements = [element for element in elements if element.get("tag") != "markdown"
+                    or element.get("text_size") != "notation"]
+        elements.insert(1, _md(f"第 {page + 1}/{pages} 页 · 详情请点会话查看"))
+        card = _card("🖥 电脑上的会话", "blue", elements)
+    return card
 
 
 # ---------- 「等你」时它在问什么（第 8 轮）----------

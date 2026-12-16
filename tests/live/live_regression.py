@@ -33,7 +33,7 @@ def send(chat: str, text: str) -> bool:
 
 
 def messages(chat: str, n: int = 20) -> list:
-    d = lark("im", "+chat-messages-list", "--chat-id", chat, "--page-size", str(n), "--sort", "desc")
+    d = lark("im", "+chat-messages-list", "--chat-id", chat, "--page-size", str(n), "--order", "desc")
     return [m for m in (d.get("data") or {}).get("messages") or []]
 
 
@@ -133,6 +133,23 @@ def case_group_relay(dm: str) -> tuple:
     if any("确认，开始说话" in t for t in bot_texts(chat)):
         return False, "出现了多余的确认卡"
     return True, "群里两轮都回了"
+
+
+def case_overview(dm: str) -> tuple:
+    before = messages(dm, 10)
+    if not before or not send(dm, "/sessions"):
+        return False, "无法读取私聊基线或发送会话总览命令"
+    seen = {msg["message_id"] for msg in before}
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        for msg in messages(dm, 10):
+            if msg["message_id"] in seen or msg.get('sender', {}).get('sender_type') != 'app':
+                continue
+            body = msg.get('content') or ''
+            if all(word in body for word in ('电脑上的会话', '最近活动优先', '只看已打开', 'Claude', 'Codex', 'opencode', '下一页')):
+                return True, '新总览卡包含三家工具、已打开筛选和翻页'
+        time.sleep(2)
+    return False, '未回读到符合预期的新总览卡'
 
 
 def case_find(dm: str) -> tuple:
@@ -784,6 +801,7 @@ def case_ceo_status_role(dm: str) -> tuple:
 
 
 CASES = {
+    "overview": case_overview,
     "ceo_role": case_ceo_role,
     "ceo_status_role": case_ceo_status_role,
     "toolbar_codex": case_toolbar_codex,
