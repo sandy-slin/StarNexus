@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -140,7 +141,7 @@ class SessionRecencyTest(unittest.TestCase):
         self.assertEqual([item.id for item in result], [SID + 'a', SID])
         self.assertEqual(result[-1].status, 'running')
 
-    def test_suspended_running_claude_uses_started_at_not_wake_touch(self):
+    def test_idle_claude_without_messages_uses_start_not_wake_touch(self):
         adapter = claude.ClaudeAdapter(home=str(self.root), procs=lambda: ProcTable())
         live = claude._iso_to_epoch('2026-12-15T01:00:00Z')
         touched = claude._iso_to_epoch('2026-12-16T01:00:00Z')
@@ -173,6 +174,19 @@ class SessionRecencyTest(unittest.TestCase):
         history = adapter._history_session('session', str(path), activity + 900, None, None)
         self.assertEqual(live.updated_at, activity)
         self.assertEqual(history.updated_at, activity)
+
+    def test_bulk_touch_does_not_displace_recent_claude_history(self):
+        folder = self.root / 'projects' / 'project'
+        folder.mkdir(parents=True)
+        for index in range(15):
+            path = folder / f'00000000-0000-0000-0000-{index:012}.jsonl'
+            stamp = '2026-12-12T00:00:00Z' if index == 0 else '2026-12-01T00:00:00Z'
+            path.write_text(json.dumps(dict(type='user', timestamp=stamp, message=dict(content='hello'))) + '\n')
+            touched = claude._iso_to_epoch('2026-12-13T00:00:00Z') + index
+            os.utime(path, (touched, touched))
+        adapter = claude.ClaudeAdapter(home=str(self.root), app_root=str(self.root), bridge_home=str(self.root),
+                                      procs=lambda: ProcTable())
+        self.assertEqual([item.id for item in adapter.list(1)], ['00000000-0000-0000-0000-000000000000'])
 
     def test_failed_process_scan_keeps_history_without_send_permission(self):
         adapter = claude.ClaudeAdapter(home=str(self.root), app_root=str(self.root),

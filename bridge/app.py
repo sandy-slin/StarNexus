@@ -377,9 +377,6 @@ def _split_ns_args(tool: str, rest: list, pick_model, pick_effort) -> tuple:
     没有第一句（下一句话才是）。
     """
     words = list(rest)
-    def resolve(word: str) -> str:
-        model = pick_model(tool, word)
-        return ("" if model == "@default" else model)
     if "--" in words:
         cut = words.index("--")
         head, first = words[:cut], " ".join(words[cut + 1:]).strip()
@@ -387,17 +384,17 @@ def _split_ns_args(tool: str, rest: list, pick_model, pick_effort) -> tuple:
         for _ in range(2):
             if head and not effort and pick_effort(tool, head[-1]):
                 effort, head = pick_effort(tool, head[-1]), head[:-1]
-            elif head and not model and resolve(head[-1]):
-                model, head = resolve(head[-1]), head[:-1]
+            elif head and not model and pick_model(tool, head[-1]):
+                model, head = pick_model(tool, head[-1]), head[:-1]
         return head, model, effort, first
     for i, word in enumerate(words):
         if i == 0:
             continue
-        if resolve(word) or pick_effort(tool, word):
+        if pick_model(tool, word) or pick_effort(tool, word):
             head, model, effort, j = words[:i], "", "", i
             while j < len(words) and j < i + 2:
-                if not model and resolve(words[j]):
-                    model = resolve(words[j])
+                if not model and pick_model(tool, words[j]):
+                    model = pick_model(tool, words[j])
                 elif not effort and pick_effort(tool, words[j]):
                     effort = pick_effort(tool, words[j])
                 else:
@@ -408,8 +405,8 @@ def _split_ns_args(tool: str, rest: list, pick_model, pick_effort) -> tuple:
     for _ in range(2):
         if words and not effort and pick_effort(tool, words[-1]):
             effort, words = pick_effort(tool, words[-1]), words[:-1]
-        elif words and not model and resolve(words[-1]):
-            model, words = resolve(words[-1]), words[:-1]
+        elif words and not model and pick_model(tool, words[-1]):
+            model, words = pick_model(tool, words[-1]), words[:-1]
     return words, model, effort, ""
 
 
@@ -5121,7 +5118,6 @@ class Bridge(CeoUIMixin):
             timeout=lambda: float(getattr(self.policy, "turn_timeout_sec", 600) or 600),
             roster=roster,
             ui=self._build_ceo_ui(),
-            model_catalog=getattr(getattr(self, "model_prefs", None), "catalog", None),
         )
 
     def _build_ceo_ui(self):
@@ -5232,9 +5228,8 @@ class Bridge(CeoUIMixin):
             await asyncio.to_thread(self._send_ns_card, scope, chat_id, tool)
             return True
         from .fleet.newsession import pick_effort, pick_model
-        picker = self._pick_session_model
 
-        rest, model, effort, first = _split_ns_args(tool, args[1:], picker, pick_effort)
+        rest, model, effort, first = _split_ns_args(tool, args[1:], pick_model, pick_effort)
         if not rest:
             await asyncio.to_thread(self._send_ns_card, scope, chat_id, tool, "", model, effort)
             return True
@@ -5259,19 +5254,6 @@ class Bridge(CeoUIMixin):
             return True
         self._arm_new_session(scope, chat_id, tool, found.workspace, model, effort, name=name)
         return True
-
-    def _pick_session_model(self, tool: str, word: str) -> str:
-        from .fleet.newsession import MODEL_ALIASES
-
-        value = str(word or "").strip().lower()
-        alias = MODEL_ALIASES.get(tool, {}).get(value, "")
-        if alias in ("@default", "gpt-6-sol"):
-            catalog = getattr(getattr(self, "model_prefs", None), "catalog", None)
-            model = catalog.default_name(tool) if catalog is not None else ""
-            if model:
-                return model
-            return "@default" if alias == "@default" else ""
-        return alias
 
     async def _new_project(self, scope: str, chat_id: str, args: list) -> None:
         """`/ns project new <路径> [--git] [claude|codex]`：建项目目录，然后接着选工具（或直接进第一句）。"""

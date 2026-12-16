@@ -608,7 +608,7 @@ class ClaudeAdapter(Adapter):
                     return path
         return ""
 
-    def _recent_jsonls(self, want: int) -> list:
+    def _recent_jsonls(self) -> list:
         """返回 Claude 文件活动时间初筛；最终会按会话消息时间重排。"""
         found = []
         for folder in self._project_dirs():
@@ -628,7 +628,7 @@ class ClaudeAdapter(Adapter):
                     continue
                 found.append((mtime, name[:-6], entry.path))
         found.sort(reverse=True)
-        return found[:want]
+        return found
 
     # ---------- 能不能发 ----------
 
@@ -733,8 +733,6 @@ class ClaudeAdapter(Adapter):
         path = self._jsonl_path(sid, include_bridge=True)
         records = _read_tail(path, TITLE_TAIL_BYTES)[0] if path else []
         activity = _activity_at(records)
-        # Claude registry updatedAt/statusUpdatedAt 可能在系统唤醒时统一刷新；
-        # 对当前由活进程持有的会话，用真实对话活动，没读到时回退到启动时间。
         updated = activity or start_updated or max((_ms_to_epoch(r.get("updatedAt")) for r in recs), default=0.0)
         if path and not updated:
             try:
@@ -836,7 +834,7 @@ class ClaudeAdapter(Adapter):
     # ---------- list ----------
 
     def list(self, limit: int = 20) -> list:
-        """活的在前，再按 jsonl 的 mtime 补最近的历史会话。App 里归档了的不列。"""
+        """列出打开的会话和最近的历史会话，按活动时间倒序。"""
         limit = max(int(limit or 0), 0)
         if limit == 0:
             return []
@@ -856,14 +854,14 @@ class ClaudeAdapter(Adapter):
             app = {}
             errors.append(friendly_error(exc, "读不到 Claude App 的会话标题"))
         try:
-            recent = self._recent_jsonls(limit + len(seen) + 10)
+            recent = self._recent_jsonls()
         except Exception as exc:
             recent = []
             errors.append(friendly_error(exc, "读不到 Claude 历史会话"))
         policy = self._get_policy()
         history = []
         for mtime, sid, path in recent:
-            if len(history) >= history_budget and mtime < min(item.updated_at for item in history):
+            if len(history) == history_budget and mtime < history[-1].updated_at:
                 break
             if sid in seen:
                 continue
@@ -878,12 +876,13 @@ class ClaudeAdapter(Adapter):
                 if ps_failed and sess.can_send:
                     sess = replace(sess, can_send=False, why_not_send=WHY_SEND_UNKNOWN)
                 history.append(sess)
+                history.sort(key=lambda session: (-session.updated_at, session.id))
+                del history[history_budget:]
             except Exception as exc:
                 errors.append(friendly_error(exc, "有个 Claude 历史会话读不出来"))
             seen.add(sid)
         self.last_error = "；".join(e for e in errors if e)
-        history.sort(key=lambda session: (-session.updated_at, session.id))
-        out.extend(history[:history_budget])
+        out.extend(history)
         out.sort(key=lambda session: (-session.updated_at, session.id))
         return out
 
