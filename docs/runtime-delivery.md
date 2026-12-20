@@ -9,7 +9,7 @@
 5. `deploy.py --status` 核对 `current` 指向刚才的提交。
 6. 确认 launchd 为 `running`，日志出现飞书连接成功（第 4 步已自动检查，这里人工再看一眼）。
 7. 按 [`computer-use.md`](computer-use.md) 做真实验收，按 [`menu-update.md`](menu-update.md) 做菜单验收。
-8. 跑真机回归 `SN_DM_CHAT=<林森和 Her remote · Pro 的私聊 chat_id> python3 -u tests/live/live_regression.py`：以林森身份经 lark-cli 发命令、读回群消息判定，覆盖新建 Claude / Codex 会话、群里接着聊、/find。要在前台跑（后台跑会随 shell 退出被杀掉）；它只证明服务端结果，卡片点按和客户端画面仍按第 7 步用 Computer Use 复核。
+8. 跑真机回归 `SN_DM_CHAT=<林森和 Her remote · Pro 的私聊 chat_id> python3 -u tests/live/live_regression.py`：以林森身份经 lark-cli 发命令、读回群消息判定，覆盖新建 Claude / Codex 会话、群里接着聊、/find。要在前台跑（后台跑会随 shell 退出被杀掉）；它只证明服务端结果，卡片点按和客户端画面仍按第 7 步用 Computer Use 复核。每条用例结束（无论通过或失败）必须在 `finally` 收尾，只解散本条用例新建、名称带 `lr-` 或 `SN·回归·CEO` 标识、且确认当前用户为群主的普通测试群；任何校验不明或解散失败都保留群并将整次回归标为失败，输出群 ID 供跟进。创建后立即把 chat_id 原子写入 `~/.carher-feishu-agent/test-groups-pending.json`，测试重跑时先重试清理旧记录；成功并通过二次读取确认群已解散后移除记录。禁止按名字模糊匹配清理旧群、基线已有群或真实会话群。CEO 本地 E2E 不创建飞书群，不做群清理。
 
 ## 不让安装包覆盖仓库代码
 

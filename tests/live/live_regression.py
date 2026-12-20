@@ -13,10 +13,16 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 
 HOME = os.path.expanduser("~/.carher-feishu-agent")
 WORK = os.path.expanduser("~/work/AI_native/live-regression")
+TEST_GROUP_PREFIXES = ("SN·Claude·lr-", "SN·Codex·lr-", "SN·opencode·lr-", "SN·回归·CEO")
+GROUP_CLEANUP_FAILURES = []
+CREATED_TEST_GROUPS = []
+PENDING_GROUPS_PATH = os.path.join(HOME, "test-groups-pending.json")
 
 
 def lark(*args: str) -> dict:
@@ -47,6 +53,94 @@ def group_name(chat: str) -> str:
     return str((d.get("data") or {}).get("name") or "")
 
 
+def group_info(chat: str) -> dict:
+    return lark("im", "chats", "get", "--chat-id", chat)
+
+
+def pending_test_groups() -> list:
+    try:
+        with open(PENDING_GROUPS_PATH, encoding="utf-8") as fh:
+            values = json.load(fh)
+        return [chat for chat in values if isinstance(chat, str) and chat.startswith("oc_")]
+    except FileNotFoundError:
+        return []
+
+
+def save_pending_test_groups(chats: list) -> None:
+    os.makedirs(os.path.dirname(PENDING_GROUPS_PATH), exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="test-groups-", suffix=".tmp",
+                                     dir=os.path.dirname(PENDING_GROUPS_PATH))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(sorted(set(chats)), fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, PENDING_GROUPS_PATH)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def register_test_group(chat: str) -> None:
+    CREATED_TEST_GROUPS.append(chat)
+    save_pending_test_groups(pending_test_groups() + [chat])
+
+
+def disband_test_group(chat: str) -> tuple:
+    """解散本轮创建的普通 SN 测试群；不确定群名 / 类型 / 群主时 fail closed。"""
+    response = group_info(chat)
+    if not response.get("ok"):
+        error = response.get("error") or {}
+        if error.get("code") == 232009:
+            return True, f"已解散 {chat}"
+        return False, f"无法核验测试群 {chat}：{error.get('message', 'unknown error')}"
+    info = response.get("data") or {}
+    name = str(info.get("name") or "")
+    if not any(name.startswith(prefix) for prefix in TEST_GROUP_PREFIXES):
+        return False, f"跳过非测试群 {name or chat}"
+    if info.get("chat_mode") != "group":
+        return False, f"跳过非普通群 {name}"
+    status = lark("auth", "status", "--verify")
+    current_user = str(((status.get("identities") or {}).get("user") or {}).get("openId") or "")
+    owner = str(info.get("owner_id") or "")
+    if not current_user or not owner or current_user != owner:
+        return False, f"未解散 {name}：无法确认当前用户是群主"
+    result = lark("api", "DELETE", f"/open-apis/im/v1/chats/{chat}")
+    if not result.get("ok"):
+        return False, f"解散失败 {name}：{(result.get('error') or {}).get('message', 'unknown error')}"
+    verify = group_info(chat)
+    error = verify.get("error") or {}
+    if verify.get("ok") or error.get("code") != 232009:
+        return False, f"未能确认 {name} 已解散"
+    return True, name
+
+
+@contextmanager
+def test_group_scope():
+    """单条用例结束时只解散本轮新建且带测试前缀的群。"""
+    before = set(binds())
+    registered_at = len(CREATED_TEST_GROUPS)
+    try:
+        yield
+    finally:
+        for chat, bound in binds().items():
+            if chat not in before and isinstance(bound, dict) and \
+                    str(bound.get("name") or "").startswith(TEST_GROUP_PREFIXES):
+                register_test_group(chat)
+        chats = list(dict.fromkeys(CREATED_TEST_GROUPS[registered_at:]))
+        del CREATED_TEST_GROUPS[registered_at:]
+        for chat in chats:
+            try:
+                ok, note = disband_test_group(chat)
+            except Exception as exc:  # noqa: BLE001
+                ok, note = False, f"解散检查异常：{exc}"
+            print(f"{'CLEAN' if ok else 'CLEANUP-FAIL'} 测试群 {note}", flush=True)
+            if not ok:
+                GROUP_CLEANUP_FAILURES.append((chat, note))
+            else:
+                save_pending_test_groups([item for item in pending_test_groups() if item != chat])
+
+
 def binds() -> dict:
     with open(os.path.join(HOME, "chat_binds.json"), encoding="utf-8") as fh:
         return json.load(fh).get("binds") or {}
@@ -55,8 +149,13 @@ def binds() -> dict:
 def wait_new_group(before: set, timeout: float = 360) -> str:
     end = time.time() + timeout
     while time.time() < end:
-        new = [k for k in binds() if k not in before]
+        current = binds()
+        new = [chat for chat, bound in current.items()
+               if chat not in before and isinstance(bound, dict)
+               and str(bound.get("name") or "").startswith(TEST_GROUP_PREFIXES)]
         if new:
+            for chat in new:
+                register_test_group(chat)
             return new[0]
         time.sleep(3)
     return ""
@@ -736,6 +835,7 @@ def _ceo_group(dm: str, name: str) -> tuple:
     chat, code, msg = client.create(name, owner)
     if not chat:
         return "", f"建群失败 code={code} {msg}"
+    register_test_group(chat)
     time.sleep(4)
     if not send(chat, "/ceo 群"):
         return "", "发 /ceo 群失败"
@@ -818,14 +918,34 @@ def main(argv: list) -> int:
         print("先设置 SN_DM_CHAT（林森和 Her remote · Pro 的私聊 chat_id）")
         return 2
     names = argv or list(CASES)
+    GROUP_CLEANUP_FAILURES.clear()
+    stale = pending_test_groups()
+    for chat in stale:
+        try:
+            ok, note = disband_test_group(chat)
+        except Exception as exc:  # noqa: BLE001
+            ok, note = False, f"解散检查异常：{exc}"
+        print(f"{'CLEAN' if ok else 'CLEANUP-FAIL'} 上次遗留测试群 {note}", flush=True)
+        if ok:
+            save_pending_test_groups([item for item in pending_test_groups() if item != chat])
+        else:
+            GROUP_CLEANUP_FAILURES.append((chat, note))
+    if GROUP_CLEANUP_FAILURES:
+        print("清理上次遗留测试群失败；为避免继续堆积，本轮未启动：" +
+              ", ".join(chat for chat, _ in GROUP_CLEANUP_FAILURES), flush=True)
+        return 1
     failed = 0
     for key in names:
         try:
-            ok, note = CASES[key](dm)
+            with test_group_scope():
+                ok, note = CASES[key](dm)
         except Exception as exc:  # noqa: BLE001
             ok, note = False, f"异常：{exc}"
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {key}: {note}", flush=True)
+    if GROUP_CLEANUP_FAILURES:
+        failed += len(GROUP_CLEANUP_FAILURES)
+        print("清理失败的测试群：" + ", ".join(chat for chat, _ in GROUP_CLEANUP_FAILURES), flush=True)
     print(f"共 {len(names)} 条，失败 {failed} 条")
     return 1 if failed else 0
 
