@@ -389,7 +389,7 @@ class CodexAdapter(Adapter):
         return {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
 
     _WANTED = (
-        "id", "source", "thread_source", "attached_thread_parent_id", "cwd", "name", "title",
+        "id", "source", "thread_source", "attached_thread_parent_id", "parent_thread_id", "cwd", "name", "title",
         "preview", "first_user_message", "archived", "updated_at", "updated_at_ms",
         "recency_at_ms", "rollout_path", "model",
     )
@@ -410,8 +410,14 @@ class CodexAdapter(Adapter):
             clauses = [where] if where else []
             if "archived" in cols and not include_archived:
                 clauses.append("coalesce(archived, 0) = 0")
-            if "source" in cols and skip_subagents:
-                clauses.append("coalesce(source, '') not like '{%'")  # 子 agent 行先在 SQL 里筛一道
+            if skip_subagents:
+                if "source" in cols:
+                    clauses.append("ltrim(coalesce(source, '')) not like '{%'")
+                if "thread_source" in cols:
+                    clauses.append("coalesce(thread_source, '') != 'subagent'")
+                for column in ("attached_thread_parent_id", "parent_thread_id"):
+                    if column in cols:
+                        clauses.append(f"coalesce({column}, '') = ''")
             timestamps = [f"coalesce({column}, 0)" for column in ("recency_at_ms", "updated_at_ms") if column in cols]
             if "updated_at" in cols:
                 timestamps.append("coalesce(updated_at, 0) * 1000")
@@ -693,28 +699,28 @@ class CodexAdapter(Adapter):
     # ---------- 公开方法 ----------
 
     def list(self, limit: int = 20) -> list:
-        """最近的会话：在跑的在前，其余按最近活动排。不按模型提供方过滤；跳过子 agent 和已归档的。"""
+        """全部打开的主会话和最近 limit 条历史，统一按活动时间排序。"""
         self.last_error = ""
         try:
             limit = max(1, int(limit))
-            rows = self._query(limit=limit)
             state = self._state()
-            seen = {str(r["id"]).lower() for r in rows}
-            missing = [tid for tid in state if tid not in seen]
-            for tid in missing:
-                row = self._row(tid)
-                if row is not None:
-                    rows.append(row)
-            sessions = [self._session(r, state.get(str(r["id"]).lower())) for r in rows]
+            rows = self._query(limit=limit + len(state))
+            indexed = {str(row['id']).lower(): row for row in rows}
+            history = [row for tid, row in indexed.items() if tid not in state][:limit]
+            sessions = [self._session(row, None) for row in history]
+            for tid, holder in state.items():
+                row = indexed.get(tid)
+                if row is None:
+                    matches = self._query('id = ?', (tid,), limit=1, include_archived=True, skip_subagents=False)
+                    if not matches and self.last_error:
+                        continue
+                    row = matches[0] if matches else {'id': tid}
+                if not _is_subagent(row):
+                    sessions.append(self._session(row, holder))
         except Exception as exc:  # 兜底：任何意外都不抛给上层
             self.last_error = friendly_error(exc, "读 Codex 会话失败（codex list）")
             return []
-        live = [s for s in sessions if s.owner != "none"]
-        rest = [s for s in sessions if s.owner == "none"]
-        live.sort(key=lambda s: s.updated_at, reverse=True)
-        rest.sort(key=lambda s: s.updated_at, reverse=True)
-        # 在跑的全部留着，limit 只截历史（和 Claude 一致；原来在跑的超过 limit 也会被截掉）
-        return live + rest[:limit]
+        return sorted(sessions, key=lambda item: (-item.updated_at, item.id))
 
     def running(self) -> list:
         """被占着的会话（App / 终端 / 桥自己）。没有 threads 行的也列出来，标题留空。"""

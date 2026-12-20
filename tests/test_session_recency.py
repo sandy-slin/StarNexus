@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -128,6 +129,31 @@ class SessionRecencyTest(unittest.TestCase):
         newest = adapter._query(limit=1)[0]
         self.assertEqual(newest['id'], 'new')
         self.assertEqual(adapter._session(newest, None).updated_at, 1700000005)
+
+    def test_codex_history_budget_excludes_open_threads_and_subagents(self):
+        adapter = CodexAdapter(home=str(self.root))
+        with closing(sqlite3.connect(adapter.db_path)) as db, db:
+            db.execute('create table threads (id text, updated_at integer, thread_source text)')
+            db.executemany('insert into threads values (?,?,?)', [
+                ('child', 1700000005, 'subagent'), ('open', 1700000004, 'user'),
+                ('recent', 1700000003, 'user'), ('older', 1700000002, 'user'), ('busy', 1700000001, 'user')])
+        state = {'open': ('app', (42,), 'idle'), 'busy': ('terminal', (43,), 'running'),
+                 'pending': ('bridge', (44,), 'running'), 'child': ('app', (45,), 'running')}
+        with patch.object(adapter, '_state', return_value=state):
+            result = adapter.list(1)
+        self.assertEqual([item.id for item in result], ['open', 'recent', 'busy', 'pending'])
+        self.assertFalse(result[-1].can_send)
+
+    def test_opencode_running_session_does_not_consume_history_budget(self):
+        path = str(self.root / 'opencode.db')
+        make_db(path, str(self.root))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executemany("insert into session_v2 values (?, null, 'old', ?, ?)",
+                           [(SID + suffix, str(self.root), 1700000000000 + index)
+                            for index, suffix in enumerate(('a', 'b'))])
+        adapter = OpencodeAdapter(db_path=path)
+        adapter.jobs.register(42, 'now', 'opencode', SID)
+        self.assertEqual([item.id for item in adapter.list(1)], [SID, SID + 'b'])
 
     def test_opencode_older_running_task_survives_limit(self):
         path = str(self.root / 'opencode.db')

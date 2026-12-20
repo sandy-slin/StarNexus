@@ -148,11 +148,13 @@ class OpencodeAdapter(Adapter):
             active = sorted({job.session_id for job in self.jobs.jobs(tool=TOOL) if is_session_id(job.session_id)})
             query = "select id, title, directory, time_updated from session_v2 where parent_id is null"
             order = " order by time_updated desc, id"
-            rows = conn.execute(query + order + " limit ?", (int(limit),)).fetchall()
-            missing = set(active).difference(row[0] for row in rows)
-            if missing:
-                slots = ','.join('?' for _ in missing)
-                rows.extend(conn.execute(query + f" and id in ({slots})" + order, tuple(missing)))
+            if active:
+                slots = ','.join('?' for _ in active)
+                history = query + f" and id not in ({slots})" + order + " limit ?"
+                combined = f"select * from ({history}) union all " + query + f" and id in ({slots})" + order
+                rows = conn.execute(combined, (*active, int(limit), *active)).fetchall()
+            else:
+                rows = conn.execute(query + order + " limit ?", (int(limit),)).fetchall()
         except sqlite3.Error as exc:
             self.last_error = friendly_error(exc, "读 opencode 会话失败")
             return []

@@ -47,6 +47,13 @@ def main():
     bridge.settings = SimpleNamespace(owner_open_ids={'check'})
     bridge._loop = None
     snapshot, state = bridge._remember_overview('oc_check', view, [])
+    for tool in view.ok_tools:
+        adapter = control.fleet.adapter(tool)
+        opened = {item.key for item in adapter.running()}
+        visible = {item.key for item in state[0].running if item.tool == tool}
+        if adapter.last_error or opened != visible:
+            raise RuntimeError(f'{tool} 独立扫描与总览不一致：漏 {len(opened-visible)}，多 {len(visible-opened)}，请排查或在会话稳定时重试')
+        print(tool, '独立核对已打开', len(opened), '条 PASS')
     for tool in ['', *view.ok_tools]:
         for live in (False, True):
             check(bridge, state[0], tool, live, snapshot)
