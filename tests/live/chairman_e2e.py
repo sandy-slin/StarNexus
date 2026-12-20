@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge.approval import ApprovalGate, hook_settings  # noqa: E402
 from bridge.fleet import ceo, evidence, roles  # noqa: E402
+from bridge.fleet.catalog import Catalog
 from bridge.fleet.control import build_default  # noqa: E402
 from bridge.policy import Policy  # noqa: E402
 
@@ -79,6 +80,7 @@ class Harness:
             self.control, lambda chat, text: self.log.append(text),
             policy=lambda: self.policy,
             projects=lambda: [(project_label, self.repo)],
+            codex_names=lambda: Catalog().names('codex'),
             approval_dir=self._approval_dir,
             spawn=lambda fn: fn(),
             timeout=lambda: 900.0,

@@ -642,8 +642,9 @@ def case_ns_one_line(dm: str) -> tuple:
         return False, f"群名不对：{gname}"
     if not wait_bot(chat, "LR-ONE-OK", timeout=240):
         return False, "群里没等到 LR-ONE-OK"
-    if not any("gpt-6-sol" in t and "高" in t for t in bot_texts(chat)):
-        return False, "状态卡没写 gpt-6-sol / 高"
+    import re
+    if not any(re.search(r'gpt-\d+(?:\.\d+)?-sol / 高', text) for text in bot_texts(chat)):
+        return False, "状态卡没写当前 Sol 模型 / 高"
     return True, gname
 
 

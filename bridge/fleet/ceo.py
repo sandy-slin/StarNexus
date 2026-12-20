@@ -31,6 +31,7 @@ import uuid
 from typing import Any, Callable, Optional
 
 from . import evidence
+from .newsession import codex_tiers
 
 logger = logging.getLogger("feishu-bridge.ceo")
 
@@ -104,7 +105,7 @@ ROLE = (
     "最后把总结果交给董事长。只有真正需要人拍板（取舍、授权、缺信息、风险操作）时才问董事长。\n"
     "能力约束：Claude 和 Codex 都按当前权限档位工作；trusted / write 档可按工作区规则改文件和运行命令，readonly 档只读。"
     "需要改代码的子任务可以交给 Claude 或 Codex；评审、分析、调研同样可以交给两者。"
-    "可选模型：Claude 用 " + " / ".join(CLAUDE_MODELS) + "；Codex 用 " + " / ".join(CODEX_MODELS) + "。"
+    "可选模型：Claude 用 " + " / ".join(CLAUDE_MODELS) + "。"
     "所有输出用简体中文。"
 )
 
@@ -119,9 +120,9 @@ def short(text: Any, limit: int = 24) -> str:
     return _clip(text, limit)
 
 
-def clean_model(tool: str, model: Any) -> str:
+def clean_model(tool: str, model: Any, codex_models=CODEX_MODELS) -> str:
     model = str(model or "").strip()
-    allowed = CLAUDE_MODELS if tool == "claude" else CODEX_MODELS
+    allowed = CLAUDE_MODELS if tool == "claude" else codex_models
     return model if model in allowed else ""
 
 
@@ -193,8 +194,10 @@ def accept_lines(goal: str, limit: int = 6) -> list:
     return out
 
 
-def plan_prompt(goal: str, projects: list, human: list, roles: list = (), cap: int = MAX_SUBTASKS) -> str:
-    lines = [ROLE, "", "## 总任务", goal, "", "## 可用项目（project 填序号）"]
+def plan_prompt(goal: str, projects: list, human: list, roles: list = (), cap: int = MAX_SUBTASKS,
+                codex_models=CODEX_MODELS) -> str:
+    options = ' / '.join(codex_models) or '工具默认（model 留空）'
+    lines = [ROLE, f'Codex 用 {options}。', "", "## 总任务", goal, "", "## 可用项目（project 填序号）"]
     for i, (name, _path) in enumerate(projects):
         lines.append(f"{i}. {name}")
     if roles:
@@ -302,7 +305,8 @@ class Orchestrator:
                  timeout: Callable[[], float] = lambda: 600.0,
                  spawn: Optional[Callable[[Callable], Any]] = None,
                  now: Callable[[], float] = time.time,
-                 roster: Any = None, ui: Any = None) -> None:
+                 roster: Any = None, ui: Any = None, codex_names: Callable = lambda: CODEX_MODELS) -> None:
+        self.codex_names = codex_names
         self.roster = roster  # 岗位注册表（roles.Roster）；None 或没人在岗 ⇒ 原型行为
         # 卡片界面（2.0.0 前端，app.CeoUI）：board(m) / subtask_started(m, sub) / delivered(m)。
         # None ⇒ 全是文字消息（原型行为）。每个钩子都兜住异常：卡片坏了不能拖垮任务。
@@ -761,7 +765,8 @@ class Orchestrator:
             self._roster_warned.add(chat)
             self.say(chat, "ℹ️ 专职岗位没加载上，这次按通用会话派活。")
         try:
-            plan = self.brain.ask(plan_prompt(m["goal"], projects, m["human"], duty, cap), PLAN_SCHEMA)
+            models = tuple(codex_tiers(self.codex_names()).values())
+            plan = self.brain.ask(plan_prompt(m["goal"], projects, m["human"], duty, cap, models), PLAN_SCHEMA)
         except BrainError as exc:
             with self.store.lock:
                 m["state"] = "failed"
@@ -785,10 +790,10 @@ class Orchestrator:
             # CEO 大脑给的不一样就改回去并写明 —— 否则岗位定义里的工具 / 模型形同虚设。
             # 只有岗位定义里没写模型（空 = 工具默认）时，才用 CEO 给的。通用会话照旧由 CEO 选。
             want_tool = raw.get("tool") if raw.get("tool") in TOOLS else ""
-            want_model = clean_model(want_tool or "claude", raw.get("model"))
+            want_model = clean_model(want_tool or "claude", raw.get("model"), models)
             if role is not None and role.tool in ("claude", "codex"):
                 tool = role.tool
-                model = clean_model(tool, role.model) or (want_model if want_tool == tool else "")
+                model = clean_model(tool, role.model, models) or (want_model if want_tool == tool else "")
                 asked = (want_tool and want_tool != tool) or (want_model and role.model and want_model != model)
                 if asked:
                     notes.append(f"{i} 号「{role.name}」按岗位定义用 {LABELS.get(tool, tool)}"
@@ -796,7 +801,7 @@ class Orchestrator:
                                  f"{LABELS.get(want_tool, want_tool or '')}{' ' + want_model if want_model else ''}）")
             else:
                 tool = want_tool or "claude"
-                model = want_model if want_tool else clean_model(tool, raw.get("model"))
+                model = want_model if want_tool else clean_model(tool, raw.get("model"), models)
             try:
                 idx = int(raw.get("project", 0))
             except (TypeError, ValueError):
@@ -834,7 +839,7 @@ class Orchestrator:
                 sub["role_name"] = role.name if role is not None else GENERIC
             subs.append(sub)
         if duty:
-            note = self._separate_review(subs)
+            note = self._separate_review(subs, models)
             if note:
                 notes.append(note)
         if not subs:
@@ -862,7 +867,7 @@ class Orchestrator:
             self.say(chat, "\n".join(line for line in lines if line))
         return True
 
-    def _separate_review(self, subs: list) -> str:
+    def _separate_review(self, subs: list, codex_models=CODEX_MODELS) -> str:
         """写审分离（CH-12）：同一任务里写代码的和评审的不能是同一个模型。撞了 ⇒ 评审换到另一个工具的默认模型。"""
         coders = [s for s in subs if s.get("role") and "code" in getattr(self.roster.get(s["role"]), "can", ())]
         reviews = [s for s in subs if s.get("role") == "reviewer"]
@@ -875,7 +880,7 @@ class Orchestrator:
                 continue
             other = "codex" if r["tool"] == "claude" else "claude"
             r["tool"] = other
-            r["model"] = CODEX_MODELS[0] if other == "codex" else CLAUDE_MODELS[1]
+            r["model"] = next(iter(codex_models), '') if other == "codex" else CLAUDE_MODELS[1]
             moved.append(str(r["n"]))
         return f"评审 {'、'.join(moved)} 号换成 {self._who(reviews[0]).split(' · ')[0]}，和写代码的错开" if moved else ""
 

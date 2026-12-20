@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import threading
 import time
@@ -49,9 +50,24 @@ MODEL_ALIASES = {
 }
 
 
-def pick_model(tool: str, word: str) -> str:
+def codex_tiers(names):
+    selected = {}
+    for name in names:
+        match = re.fullmatch(r'gpt-\d+(?:\.\d+)?-(sol|luna)', name)
+        if match:
+            selected.setdefault(match[1], name)
+    return selected
+
+
+def pick_model(tool: str, word: str, tiers=None) -> str:
     """`opus` / `luna` / 全名 → 这家认的模型名；认不出 ⇒ 空串（用默认模型）。"""
-    return MODEL_ALIASES.get(tool, {}).get(str(word or "").strip().lower(), "")
+    key = str(word or '').strip().lower()
+    if tool == 'codex' and tiers:
+        if key in tiers.values():
+            return key
+        if key in tiers:
+            return tiers[key]
+    return MODEL_ALIASES.get(tool, {}).get(key, '')
 
 
 EFFORT_ALIASES = {

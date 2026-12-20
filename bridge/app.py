@@ -5114,6 +5114,7 @@ class Bridge(CeoUIMixin):
             self._say,
             policy=lambda: _full_access(self.policy),
             projects=projects,
+            codex_names=lambda: self._ns_models('codex'),
             approval_dir=approval_dir,
             timeout=lambda: float(getattr(self.policy, "turn_timeout_sec", 600) or 600),
             roster=roster,
@@ -5227,9 +5228,11 @@ class Bridge(CeoUIMixin):
         if len(args) == 1:
             await asyncio.to_thread(self._send_ns_card, scope, chat_id, tool)
             return True
-        from .fleet.newsession import pick_effort, pick_model
+        from .fleet.newsession import codex_tiers, pick_effort, pick_model
 
-        rest, model, effort, first = _split_ns_args(tool, args[1:], pick_model, pick_effort)
+        tiers = codex_tiers(await asyncio.to_thread(self._ns_models, tool)) if tool == 'codex' else {}
+        rest, model, effort, first = _split_ns_args(
+            tool, args[1:], lambda tool, word: pick_model(tool, word, tiers), pick_effort)
         if not rest:
             await asyncio.to_thread(self._send_ns_card, scope, chat_id, tool, "", model, effort)
             return True
