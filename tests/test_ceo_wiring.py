@@ -122,6 +122,24 @@ class CeoTextRoutingTest(unittest.TestCase):
 
 
 class BuildCeoTest(unittest.TestCase):
+    def test_role_project_outside_recent_eight_is_still_available(self):
+        from unittest.mock import patch
+        from bridge.policy import Policy
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        bridge = app_mod.Bridge.__new__(app_mod.Bridge)
+        bridge.fleet = SimpleNamespace(fleet=SimpleNamespace(adapter=lambda tool: None))
+        bridge.settings = SimpleNamespace(policy=Policy(mode='trusted', workspaces=(root,), default_workspace=root,
+                                                        model='', turn_timeout_sec=60))
+        bridge.ceo = bridge._build_ceo(root)
+        dirs = [os.path.join(root, str(index)) for index in range(10)] + [os.path.join(root, 'remote_control')]
+        for index, path in enumerate(dirs):
+            os.mkdir(path)
+            os.utime(path, (1000 - index, 1000 - index))
+        with patch('bridge.workspace._scan', return_value=dirs + ['/outside/remote_control']):
+            self.assertEqual([path for label, path in bridge.ceo.projects()], dirs[:8] + dirs[-1:])
+            self.assertEqual([path for path, label in bridge._ceo_projects()], dirs[:8] + dirs[-1:])
+
     def test_none_without_fleet(self):
         bridge = app_mod.Bridge.__new__(app_mod.Bridge)
         bridge.fleet = None

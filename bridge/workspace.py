@@ -583,7 +583,7 @@ def list_dirs(policy: Policy, current: str) -> str:
     return "\n".join(lines)
 
 
-def recent_repos(policy: Policy, current: str, limit: int = 8) -> list[str]:
+def recent_repos(policy: Policy, current: str, limit: int = 8, *, include=()) -> list[str]:
     """「新建会话」选项目卡用：当前项目在第一个，后面是白名单内最近动过的仓库（都过了 resolve_workspace）。"""
     def mtime(path: str) -> float:
         try:
@@ -597,8 +597,8 @@ def recent_repos(policy: Policy, current: str, limit: int = 8) -> list[str]:
         out.append(here)
     repos = sorted(_scan(policy, want_git_only=True), key=mtime, reverse=True)
     for path in repos:
-        if len(out) >= max(int(limit), 1):
-            break
+        if len(out) >= max(int(limit), 1) and os.path.basename(path) not in include:
+            continue
         if path not in out and policy.resolve_workspace(path):
             out.append(path)
     return out

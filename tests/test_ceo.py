@@ -345,6 +345,19 @@ class CeoTest(unittest.TestCase):
 
 
 class BrainTest(unittest.TestCase):
+    def test_retry_only_unparseable_plan_once(self):
+        from unittest.mock import Mock
+
+        invalid = SimpleNamespace(returncode=0, stdout='{"result":"not a plan"}')
+        valid = SimpleNamespace(returncode=0, stdout='{"structured_output":{"summary":"ok"}}')
+        runner = Mock(side_effect=[invalid, valid])
+        self.assertEqual(ceo.ClaudeBrain(run=runner).ask('hi', ceo.PLAN_SCHEMA)['summary'], 'ok')
+        for schema, count in ((ceo.PLAN_SCHEMA, 2), (ceo.REVIEW_SCHEMA, 1)):
+            runner = Mock(return_value=invalid)
+            with self.assertRaises(ceo.BrainError):
+                ceo.ClaudeBrain(run=runner).ask('hi', schema)
+            self.assertEqual(runner.call_count, count)
+
     def test_brain_argv_has_no_tools_and_parses(self):
         seen = {}
 

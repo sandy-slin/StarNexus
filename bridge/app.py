@@ -5068,9 +5068,7 @@ class Bridge(CeoUIMixin):
             return {}
 
         def projects() -> list:
-            policy = self.policy
-            dirs = workspace_mod.recent_repos(policy, "", 8)
-            return [(workspace_mod.short_name(d, policy), d) for d in dirs]
+            return [(label, path) for path, label in self._ceo_projects()]
 
         def approval_dir(tool: str, key: str) -> str:
             return self._fleet_approval_dir(tool, key, self.policy) if tool in ("claude", "codex") else ""
