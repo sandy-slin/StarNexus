@@ -327,13 +327,14 @@ def _red_png(path: str) -> None:
 
 
 def _upload_image_as_bot(path: str) -> str:
-    """林森的用户授权没有 im:resource:upload ⇒ 用 bot 身份上传拿 image_key，再以林森身份发进群。"""
-    out = subprocess.run(["lark-cli", "im", "images", "create", "--as", "bot", "--data", '{"image_type":"message"}',
-                          "--file", f"image={path}", "--format", "json"], capture_output=True, text=True, timeout=60)
-    try:
-        return str((json.loads(out.stdout or "{}").get("data") or {}).get("image_key") or "")
-    except json.JSONDecodeError:
-        return ""
+    """用建群服务本身上传测试图，避免误用 CLI 的另一机器人。"""
+    import lark_oapi as lark_sdk
+    from bridge.fleet.brand_icons import lark_uploader
+
+    config = service_config()
+    client = lark_sdk.Client.builder().app_id(config['app_id']).app_secret(config['app_secret']).build()
+    with open(path, 'rb') as stream:
+        return lark_uploader(client)('regression', stream.read()) or ''
 
 
 def _new_session_args(dm: str, tool: str, name: str, extra: str, first: str) -> tuple:
@@ -876,18 +877,21 @@ def case_toolbar_codex(dm: str) -> tuple:
     return False, f"群上的按钮 {len(got)} 个，应有 {len(want)} 个"
 
 
+def service_config():
+    import tomllib
+
+    with open(os.path.join(HOME, 'config.toml'), 'rb') as stream:
+        config = tomllib.load(stream)
+    return {**config, **config.get('feishu', {})}
+
+
 def _service_groups():
     """用服务自己的应用建群。lark-cli 的机器人是另一个应用，拿林森的 open_id 去建群会报
     99992361「open_id cross app」（2026-12-06 实测），所以这里借服务的 GroupSetup。"""
-    import tomllib
-
-    sys.path.insert(0, os.path.join(HOME, "current"))
     from bridge.fleet.groupsetup import GroupSetup
 
-    with open(os.path.join(HOME, "config.toml"), "rb") as fh:
-        cfg = tomllib.load(fh)
-    fs = cfg.get("feishu") or cfg
-    owner = next(iter(cfg.get("owner_open_ids") or fs.get("owner_open_ids") or []), "")
+    fs = service_config()
+    owner = next(iter(fs.get('owner_open_ids') or []), '')
     return GroupSetup(fs["app_id"], fs["app_secret"]), owner
 
 
@@ -981,11 +985,7 @@ CASES = {
 
 def case_group_probe(dm):
     verified_owner()
-    import tomllib
-
-    with open(os.path.join(HOME, 'config.toml'), 'rb') as stream:
-        config = tomllib.load(stream)
-    app_id = (config.get('feishu') or config)['app_id']
+    app_id = service_config()['app_id']
     senders = {msg['sender']['id'] for msg in messages(dm) if msg.get('sender', {}).get('sender_type') == 'app'}
     if senders != {app_id} or (group_info(dm).get('data') or {}).get('chat_mode') != 'p2p':
         return False, '私聊与运行中的服务身份不匹配，停止建群'
