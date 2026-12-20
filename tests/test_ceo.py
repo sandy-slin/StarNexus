@@ -76,6 +76,17 @@ class CeoTest(unittest.TestCase):
     def texts(self):
         return "\n".join(t for _, t in self.said)
 
+    def test_codex_dispatch_uses_same_catalog_as_plan(self):
+        for requested, expected in [('gpt-6.2-sol', 'gpt-6.2-sol'), ('gpt-6-sol', '')]:
+            control = FakeControl()
+            brain = FakeBrain({'subtasks': [dict(PLAN['subtasks'][1], model=requested)]}, [])
+            orch = self.orch(brain, control)
+            orch.codex_names = lambda: ['gpt-6.2-sol', 'gpt-6.3-astra']
+            orch.start('oc_ceo', '测试')
+            self.assertIn('gpt-6.2-sol', brain.prompts[0])
+            self.assertNotIn('gpt-6-sol', brain.prompts[0])
+            self.assertEqual(control.starts[0][3], expected)
+
     def test_plan_dispatch_finish(self):
         control = FakeControl()
         brain = FakeBrain(PLAN, [{"summary": "都好了", "decision": "finish", "report": "总结果：OK"}])

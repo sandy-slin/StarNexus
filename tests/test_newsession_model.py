@@ -12,6 +12,15 @@ from bridge.workspace import Outcome, create_missing_workspace
 
 
 class PickModelTest(unittest.TestCase):
+    def test_short_tiers_follow_catalog_without_rewriting_pins(self):
+        from bridge.fleet.newsession import codex_tiers
+
+        tiers = codex_tiers(['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'other-luna'])
+        self.assertEqual(tiers, {'sol': 'gpt-6.2-sol'})
+        self.assertEqual(pick_model('codex', 'SOL', tiers), 'gpt-6.2-sol')
+        self.assertEqual(pick_model('codex', 'gpt-6-sol', tiers), 'gpt-6-sol')
+        self.assertEqual(pick_model('claude', 'sol', tiers), '')
+
     def test_short_command_and_visible_tools(self):
         self.assertIn("/ns", COMMANDS)
         self.assertEqual(START_TOOLS, ("claude", "codex", "opencode"))
