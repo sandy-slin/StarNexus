@@ -11,7 +11,7 @@
 - 先读与当前任务相关的细节文档，再修改代码。
 - 代码逻辑发生变化时，必须完成仓库测试、同步本机运行目录、重启后台服务，并核对运行状态。
 - 只在目标 bot `Her remote · Pro` 和目标 MacBook Pro2 上做真实飞书验收；不要误操作“林森的her”。
-- 所有真实飞书回归中新建的**临时测试群**必须在用例结束后自动解散；先登记本轮创建的 chat_id，`finally` 中确认测试命名、普通群类型和当前测试用户是群主后再解散并核实结果。校验不明 / 解散失败则保留群、让回归失败并记录 chat_id；不得按名字搜索或清理基线已有群、真实会话群。产品正常归档不自动解散群。操作细节见 [`docs/runtime-delivery.md`](docs/runtime-delivery.md)。
+- 飞书建群测试先验证建群和解散，失败立即停；只自动解散本次登记的临时群。见[测试群收尾](docs/runtime-delivery.md#测试群收尾)。
 - 所有交付物必须放在本仓库并由 Git 管理；交付前不得留下未跟踪的交付文件，必须提交并记录提交 SHA。
 - 每次向 GitHub 推送前，必须先把远端同步到本地（`git fetch origin` + `git pull --rebase origin main`），再推送；禁止强推。步骤见 [`docs/runtime-delivery.md`](docs/runtime-delivery.md)。
 - 临时文件、日志和运行时备份不得混入交付；最终说明必须明确交付文件路径、提交 SHA 和验证结果。
