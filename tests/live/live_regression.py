@@ -109,6 +109,9 @@ def disband_test_group(chat: str) -> tuple:
     if not result.get("ok"):
         return False, f"解散失败 {name}：{(result.get('error') or {}).get('message', 'unknown error')}"
     verify = group_info(chat)
+    if verify.get("ok") and str((verify.get("data") or {}).get("chat_status") or "") in (
+            "dissolved", "dissolved_save"):
+        return True, name
     error = verify.get("error") or {}
     if verify.get("ok") or error.get("code") != 232009:
         return False, f"未能确认 {name} 已解散"

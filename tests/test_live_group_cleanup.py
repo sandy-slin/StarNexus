@@ -51,7 +51,7 @@ class LiveGroupCleanupTest(unittest.TestCase):
     def test_disbands_only_verified_owned_regular_test_group(self):
         with patch.object(live_regression, "group_info", side_effect=[
                     {"ok": True, "data": {"name": "SN·Claude·lr-case", "chat_mode": "group", "owner_id": "ou_owner"}},
-                    {"ok": False, "error": {"code": 232009}}]), \
+                    {"ok": True, "data": {"chat_status": "dissolved"}}]), \
                 patch.object(live_regression, "lark", side_effect=[
                     {"identities": {"user": {"openId": "ou_owner"}}}, {"ok": True}]) as call:
             self.assertEqual(live_regression.disband_test_group("oc_test"), (True, "SN·Claude·lr-case"))
