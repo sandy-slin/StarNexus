@@ -76,6 +76,17 @@ class CeoTest(unittest.TestCase):
     def texts(self):
         return "\n".join(t for _, t in self.said)
 
+    def test_codex_dispatch_uses_same_catalog_as_plan(self):
+        for requested, expected in [('gpt-6.2-sol', 'gpt-6.2-sol'), ('gpt-6-sol', '')]:
+            control = FakeControl()
+            brain = FakeBrain({'subtasks': [dict(PLAN['subtasks'][1], model=requested)]}, [])
+            orch = self.orch(brain, control)
+            orch.codex_names = lambda: ['gpt-6.2-sol', 'gpt-6.3-astra']
+            orch.start('oc_ceo', '测试')
+            self.assertIn('gpt-6.2-sol', brain.prompts[0])
+            self.assertNotIn('gpt-6-sol', brain.prompts[0])
+            self.assertEqual(control.starts[0][3], expected)
+
     def test_plan_dispatch_finish(self):
         control = FakeControl()
         brain = FakeBrain(PLAN, [{"summary": "都好了", "decision": "finish", "report": "总结果：OK"}])
@@ -345,6 +356,19 @@ class CeoTest(unittest.TestCase):
 
 
 class BrainTest(unittest.TestCase):
+    def test_retry_only_unparseable_plan_once(self):
+        from unittest.mock import Mock
+
+        invalid = SimpleNamespace(returncode=0, stdout='{"result":"not a plan"}')
+        valid = SimpleNamespace(returncode=0, stdout='{"structured_output":{"summary":"ok"}}')
+        runner = Mock(side_effect=[invalid, valid])
+        self.assertEqual(ceo.ClaudeBrain(run=runner).ask('hi', ceo.PLAN_SCHEMA)['summary'], 'ok')
+        for schema, count in ((ceo.PLAN_SCHEMA, 2), (ceo.REVIEW_SCHEMA, 1)):
+            runner = Mock(return_value=invalid)
+            with self.assertRaises(ceo.BrainError):
+                ceo.ClaudeBrain(run=runner).ask('hi', schema)
+            self.assertEqual(runner.call_count, count)
+
     def test_brain_argv_has_no_tools_and_parses(self):
         seen = {}
 

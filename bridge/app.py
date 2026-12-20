@@ -33,6 +33,7 @@ import urllib.request
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -3276,8 +3277,8 @@ class Bridge(CeoUIMixin):
             logger.debug("关品牌图标失败", exc_info=True)
         return False
 
-    async def _fleet_overview(self, chat_id: str) -> None:
-        from .fleet.cards import build_overview_card, row_label
+    async def _fleet_overview(self, chat_id: str, tool: str = "", live: bool = False) -> None:
+        from .fleet.cards import overview_fallback_lines
 
         control = getattr(self, "fleet", None)
         if control is None:
@@ -3288,42 +3289,34 @@ class Bridge(CeoUIMixin):
         # 现在撞上就等那一次扫完、拿同一份结果（`notify.SharedScan`）。
         scanner = self._fleet_scanner()
         view = await asyncio.to_thread(scanner.overview)
-        from .fleet.cards import _cleaned
         from .fleet.notify import fill_unread, unread_tools
 
         # 真「慢」（超时 / 上一次还卡着）等也等不来 ⇒ 那一家用上次读到的补上、照实注明；
         # 一次都没读到过 ⇒ 说不知道。底线：有会话的时候不许说「没有」。
         unread = unread_tools(view, control)
         view = fill_unread(view, control, scanner.read_at)
+        snapshot, state = self._remember_overview(chat_id, view, unread)
+        view = state[0]
         # 标题先整段脱敏再截断（同 cards 的红字）
         # 🔴 文字兜底也要带上「它在问你…」（第 17 轮角色 E 指出）：卡片发不出去时走这条路，
         # 而那恰恰是最需要信息的时候。详情卡那边早有 `_pending_fallback` 做同一件事，总览漏了。
         # 用和卡片**同一个**函数（`cards.overview_pending_line`），不另拼一份 —— 两份会漂。
-        from .fleet.cards import overview_pending_line
-
-        lines = []
-        for session in view.sessions[:12]:
-            cleaned = _cleaned(session, _redact_text)
-            lines.append(row_label(cleaned))
-            asking = overview_pending_line(cleaned, _redact_text)
-            if asking:
-                lines.append("  " + asking)
-        lines = lines \
-            or [self._unread_headline(view, unread) if unread else "一个会话都没读到。"]
+        items = view.running if live else view.sessions
+        selected = [item for item in items if not tool or item.tool == tool]
+        lines = overview_fallback_lines(selected, _redact_text)
+        empty = ("这次没有已打开的会话。" if live else "这家目前没有会话。" if tool
+                 else "这次没有读到可显示的会话。")
+        lines = lines or ([self._unread_headline(view, unread)] if unread else [empty])
         fallback = "🖥 电脑上的会话\n" + "\n".join("· " + line for line in lines)
         if view.notes:
             fallback += "\n" + "\n".join("⚠️ " + _redact_text(n) for n in view.notes)
-        card = self._honest_overview_card(
-            build_overview_card(view, redact=_redact_text, row_button=self._overview_row_button(chat_id)),
-            view, unread)
+        card = self._overview_page(chat_id, state, snapshot, tool, live, 0)
         # 借鉴官方 20261123 第 36 轮：带品牌图标的那张先试发一次；被拒（img_key 不认 ⇒ 整张卡
         # 230099/200570）⇒ 关掉图标、按原样重造一张再走老路发。
         if card and self._send_branded_overview(chat_id, card):
             return
         if card and self._brand_icons_in(card):
-            card = self._honest_overview_card(
-                build_overview_card(view, redact=_redact_text, row_button=self._overview_row_button(chat_id)),
-                view, unread)
+            card = self._overview_page(chat_id, state, snapshot, tool, live, 0)
         if card:
             self._send_card_or_text(chat_id, card, fallback)
         else:
@@ -4800,25 +4793,49 @@ class Bridge(CeoUIMixin):
             logger.exception("问不出这个 chat 是群还是单聊 chat=%s", str(chat_id)[:12])
             return None
 
-    def _fleet_expanded_card(self, control, tool: str):
-        """「看全部」那张替换卡（dict）：最近一次扫描 + 和 `_fleet_overview` 同一套补全 / 照实改写。
+    def _remember_overview(self, chat_id, view, unread):
+        from .fleet.cards import OVERVIEW_SEEN, _AUTO, _drop_settled
 
-        没有上次的扫描、或者造卡出了错 ⇒ None（调用方退回后台扫描 + 新发一张）。
-        🔴 只读内存里的上次结果，不现扫：卡片回调 3 秒内必须返回。
-        """
+        view, gone = _drop_settled(view, _AUTO)
+        seen_at = OVERVIEW_SEEN.before(chat_id, view.at or None)
+        OVERVIEW_SEEN.mark(chat_id, view.at)
+        state = (view, gone, seen_at, unread)
+        snapshot = secrets.token_hex(4)
+        with _SCANNER_LOCK:
+            cache = self.__dict__.setdefault("_overview_snapshots", {})
+            cache[chat_id, snapshot] = state
+            while len(cache) > 16:
+                del cache[next(iter(cache))]
+        return snapshot, state
+
+    def _overview_page(self, chat_id, state, snapshot, tool, live, page):
         from .fleet.cards import build_overview_card
+
+        view, gone, seen_at, unread = state
+        card = build_overview_card(view, redact=_redact_text, expand=tool, live=live, page=page,
+                                   snapshot=snapshot, seen_at=seen_at, settled=None, gone=gone,
+                                   row_button=self._overview_row_button(chat_id))
+        return self._honest_overview_card(card, view, unread)
+
+    def _fleet_expanded_card(self, control, chat_id, click):
         from .fleet.notify import fill_unread, unread_tools
 
-        view = getattr(control, "last", None)
-        if view is None:
-            return None
+        snapshot = click.get("snapshot")
+        tool = click["tool"]
         try:
-            scanner = self._fleet_scanner()
-            unread = unread_tools(view, control)
-            view = fill_unread(view, control, getattr(scanner, "read_at", None))
-            card = self._honest_overview_card(
-                build_overview_card(view, redact=_redact_text, expand=tool,
-                                    row_button=self._overview_row_button(chat_id)), view, unread)
+            if snapshot:
+                with _SCANNER_LOCK:
+                    state = getattr(self, "_overview_snapshots", {}).get((chat_id, snapshot))
+                if state is None:
+                    return None
+            else:
+                view = getattr(control, "last", None)
+                if view is None:
+                    return None
+                unread = unread_tools(view, control)
+                view = fill_unread(view, control, self._fleet_scanner().read_at)
+                snapshot, state = self._remember_overview(chat_id, view, unread)
+            card = self._overview_page(chat_id, state, snapshot, tool, click.get("live", False), click.get("page", 0))
             return json.loads(card) if card else None
         except Exception:  # noqa: BLE001 —— 换不了卡就退回新发一张，别让这一下什么都没有
             logger.exception("「看全部」造卡失败 tool=%s，退回重新扫描", tool)
@@ -4945,13 +4962,13 @@ class Bridge(CeoUIMixin):
         if op == "more":
             # 「还有 N 个 · 点开看全部」（第 28 轮）：**原地换卡**。3 秒内必须返回 ⇒ 不现扫，
             # 用总控记着的最近一次扫描（`FleetControl.last`）。没有（刚重启）⇒ 退回后台扫一次、新发一张。
-            card = self._fleet_expanded_card(control, tool)
+            card = self._fleet_expanded_card(control, chat_id, click)
             if card is None:
-                later(self._fleet_overview(chat_id))
-                return toast("info", "这张卡太旧了，重新看一眼，新的马上发过来", "已排队:总览(无缓存)")
-            logger.info("总控点击 op=more tool=%s 结果=原地换卡", tool)
+                later(self._fleet_overview(chat_id, tool, click.get("live", False)))
+                return toast("info", "列表已过期，正在重新加载第一页", "已排队:总览(无缓存)")
+            logger.info("总控点击 op=more tool=%s live=%s page=%d 结果=原地换卡", tool,
+                        click.get("live", False), click.get("page", 0) + 1)
             return P2CardActionTriggerResponse({
-                "toast": {"type": "info", "content": "这一组全列出来了"},
                 "card": {"type": "raw", "data": card},
             })
         if op in ("open", "refresh"):
@@ -5068,9 +5085,7 @@ class Bridge(CeoUIMixin):
             return {}
 
         def projects() -> list:
-            policy = self.policy
-            dirs = workspace_mod.recent_repos(policy, "", 8)
-            return [(workspace_mod.short_name(d, policy), d) for d in dirs]
+            return [(label, path) for path, label in self._ceo_projects()]
 
         def approval_dir(tool: str, key: str) -> str:
             return self._fleet_approval_dir(tool, key, self.policy) if tool in ("claude", "codex") else ""
@@ -5097,6 +5112,7 @@ class Bridge(CeoUIMixin):
             self._say,
             policy=lambda: _full_access(self.policy),
             projects=projects,
+            codex_names=lambda: self._ns_models('codex'),
             approval_dir=approval_dir,
             timeout=lambda: float(getattr(self.policy, "turn_timeout_sec", 600) or 600),
             roster=roster,
@@ -5210,9 +5226,11 @@ class Bridge(CeoUIMixin):
         if len(args) == 1:
             await asyncio.to_thread(self._send_ns_card, scope, chat_id, tool)
             return True
-        from .fleet.newsession import pick_effort, pick_model
+        from .fleet.newsession import codex_tiers, pick_effort, pick_model
 
-        rest, model, effort, first = _split_ns_args(tool, args[1:], pick_model, pick_effort)
+        tiers = codex_tiers(await asyncio.to_thread(self._ns_models, tool)) if tool == 'codex' else {}
+        rest, model, effort, first = _split_ns_args(
+            tool, args[1:], lambda tool, word: pick_model(tool, word, tiers), pick_effort)
         if not rest:
             await asyncio.to_thread(self._send_ns_card, scope, chat_id, tool, "", model, effort)
             return True

@@ -3,7 +3,7 @@
 ## 为什么
 
 外面最常被抱怨的一条：**它在等我，手机却不响**（CC #29438 👍59、#28765 👍44）。
-总览里已经把「等你」排第一了，但要主人先想起来去点「会话」。
+总览里标出「等你」，但要主人先想起来去点「会话」。
 
 ## 这里只做判断，不发消息
 
@@ -374,7 +374,7 @@ def fill_unread(view: Any, control: Any, read_at: Optional[dict] = None,
     """
     import dataclasses
 
-    from .scan import TOOL_LABELS, _sort_key
+    from .scan import TOOL_LABELS, activity_key
 
     missing = unread_tools(view, control)
     if not missing:
@@ -408,5 +408,5 @@ def fill_unread(view: Any, control: Any, read_at: Optional[dict] = None,
             notes.append(f"{label} 这次没读出来，列的是之前读到的（{when}），点进去会重新看")
         else:
             notes.append(f"{label} 这次没读出来，不知道它那边有没有开着的会话，过几秒点「刷新」再看")
-    sessions.sort(key=_sort_key)
+    sessions.sort(key=activity_key)
     return dataclasses.replace(view, sessions=sessions, notes=notes)

@@ -9,21 +9,35 @@ SN_DM_CHAT 是林森和 Her remote · Pro 的私聊 chat_id。不传用例就全
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 
 HOME = os.path.expanduser("~/.carher-feishu-agent")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 WORK = os.path.expanduser("~/work/AI_native/live-regression")
+TEST_GROUP_PREFIXES = ("SN·Claude·lr-", "SN·Codex·lr-", "SN·opencode·lr-", "SN·回归·CEO")
+GROUP_CLEANUP_FAILURES = []
+CREATED_TEST_GROUPS = {}
+EXPECTED_NAMES = set()
+PENDING_GROUPS_PATH = os.path.join(HOME, "test-groups-pending.json")
 
 
 def lark(*args: str) -> dict:
     out = subprocess.run(["lark-cli", *args, "--as", "user", "--format", "json"],
                          capture_output=True, text=True, timeout=60)
     try:
-        return json.loads(out.stdout or "{}")
+        result = json.loads(out.stdout or "{}")
+        if isinstance(result, dict) and 'ok' not in result and 'code' in result:
+            result['ok'] = out.returncode == 0 and result['code'] == 0
+        return result
     except json.JSONDecodeError:
         return {"ok": False, "raw": out.stdout[:300] + out.stderr[:300]}
 
@@ -33,7 +47,7 @@ def send(chat: str, text: str) -> bool:
 
 
 def messages(chat: str, n: int = 20) -> list:
-    d = lark("im", "+chat-messages-list", "--chat-id", chat, "--page-size", str(n), "--sort", "desc")
+    d = lark("im", "+chat-messages-list", "--chat-id", chat, "--page-size", str(n), "--order", "desc")
     return [m for m in (d.get("data") or {}).get("messages") or []]
 
 
@@ -47,6 +61,159 @@ def group_name(chat: str) -> str:
     return str((d.get("data") or {}).get("name") or "")
 
 
+def group_info(chat: str) -> dict:
+    return lark("im", "chats", "get", "--chat-id", chat)
+
+
+def pending_test_groups() -> dict:
+    try:
+        with open(PENDING_GROUPS_PATH, encoding="utf-8") as fh:
+            values = json.load(fh)
+        if values == []:
+            return {}
+        if not isinstance(values, dict) or not all(valid_record(chat, name) for chat, name in values.items()):
+            raise ValueError('测试群登记异常或旧记录缺少精确群名，停止建群')
+        return values
+    except FileNotFoundError:
+        return {}
+
+
+def save_pending_test_groups(chats: dict) -> None:
+    os.makedirs(os.path.dirname(PENDING_GROUPS_PATH), exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="test-groups-", suffix=".tmp",
+                                     dir=os.path.dirname(PENDING_GROUPS_PATH))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(chats, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, PENDING_GROUPS_PATH)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def valid_record(chat, name):
+    return (isinstance(chat, str) and re.fullmatch(r'oc_[a-f0-9]{32}', chat) and isinstance(name, str)
+            and (name.startswith(TEST_GROUP_PREFIXES) or re.fullmatch(r'SN·(?:Claude|Codex)·.*·CEO\d+·.+', name)))
+
+
+def register_test_group(chat: str, name: str) -> None:
+    if not valid_record(chat, name):
+        raise ValueError('无效的测试群登记')
+    CREATED_TEST_GROUPS[chat] = name
+    save_pending_test_groups({**pending_test_groups(), chat: name})
+
+
+def verified_owner():
+    result = subprocess.run(['lark-cli', 'auth', 'status', '--verify', '--json'],
+                            capture_output=True, text=True, timeout=60, check=True)
+    user = json.loads(result.stdout)['identities']['user']
+    if not user.get('verified') or not user.get('openId'):
+        raise RuntimeError('无法验证当前用户')
+    return user['openId']
+
+
+def dissolved(response):
+    if response.get('ok') is True:
+        return (response.get('data') or {}).get('chat_status') in ('dissolved', 'dissolved_save')
+    return (response.get('error') or {}).get('code', response.get('code')) == 232009
+
+
+def disband_test_group(chat: str, expected: str) -> tuple:
+    """解散本轮创建的普通 SN 测试群；不确定群名 / 类型 / 群主时 fail closed。"""
+    if not valid_record(chat, expected) or pending_test_groups().get(chat) != expected:
+        return False, '非已登记测试群'
+    response = group_info(chat)
+    if dissolved(response):
+        return True, expected
+    if not response.get("ok"):
+        error = response.get("error") or {}
+        if error.get("code") == 232009:
+            return True, f"已解散 {chat}"
+        return False, f"无法核验测试群 {chat}：{error.get('message', 'unknown error')}"
+    info = response.get("data") or {}
+    name = str(info.get("name") or "")
+    if name != expected or info.get('chat_mode') != 'group' or info.get('chat_status') != 'normal':
+        return False, '群名、群类型或状态变化'
+    if str(info.get('user_count')) != '1' or info.get('external') is not False:
+        return False, '群成员或外部群状态异常'
+    current_user = verified_owner()
+    owner = str(info.get("owner_id") or "")
+    if not current_user or not owner or current_user != owner:
+        return False, f"未解散 {name}：无法确认当前用户是群主"
+    result = lark("api", "DELETE", f"/open-apis/im/v1/chats/{chat}")
+    if not result.get("ok") and not dissolved(result):
+        return False, f"解散失败 {name}：{(result.get('error') or {}).get('message', 'unknown error')}"
+    for delay in (0, 1, 3):
+        time.sleep(delay)
+        if dissolved(group_info(chat)):
+            return True, name
+    return False, f"未能确认 {name} 已解散"
+
+
+def cleanup(groups):
+    for chat, name in reversed(list(groups.items())):
+        try:
+            ok, note = disband_test_group(chat, name)
+            if ok:
+                pending = pending_test_groups()
+                pending.pop(chat)
+                save_pending_test_groups(pending)
+        except Exception as exc:
+            ok, note = False, type(exc).__name__
+        print(f"{'CLEAN' if ok else 'CLEANUP-FAIL'} 测试群 {note}", flush=True)
+        if not ok:
+            GROUP_CLEANUP_FAILURES.append((chat, note))
+
+
+def expect_group(tool, name):
+    from bridge.fleet.chatbind import group_name as session_group_name
+    expected = session_group_name(tool, name, '', project=name)
+    EXPECTED_NAMES.add(expected)
+    return set(binds())
+
+
+def discover_groups(before):
+    current = binds()
+    for chat, bound in current.items():
+        if chat not in before and bound.get('name') in EXPECTED_NAMES and chat not in CREATED_TEST_GROUPS:
+            register_test_group(chat, bound['name'])
+    parents = {chat for chat, name in CREATED_TEST_GROUPS.items() if name.startswith('SN·回归·CEO岗位·')}
+    if parents:
+        with open(os.path.join(HOME, 'ceo_missions.json'), encoding='utf-8') as stream:
+            missions = json.load(stream)['missions']
+        for mission in missions:
+            if mission['chat_id'] not in parents:
+                continue
+            for sub in mission['subtasks']:
+                chat = sub.get('group')
+                if not chat or chat in before:
+                    continue
+                bound = current.get(chat, {})
+                if not sub.get('session_id') or bound.get('id') != sub['session_id'] or bound.get('tool') != sub['tool']:
+                    raise ValueError('CEO 子群与测试任务绑定不符')
+                register_test_group(chat, bound['name'])
+
+
+@contextmanager
+def test_group_scope():
+    """单条用例结束时只解散本轮新建且带测试前缀的群。"""
+    before = set(binds())
+    CREATED_TEST_GROUPS.clear()
+    EXPECTED_NAMES.clear()
+    try:
+        yield
+    finally:
+        try:
+            discover_groups(before)
+        except Exception as exc:
+            GROUP_CLEANUP_FAILURES.append(('登记异常', type(exc).__name__))
+            raise
+        finally:
+            cleanup(CREATED_TEST_GROUPS)
+
+
 def binds() -> dict:
     with open(os.path.join(HOME, "chat_binds.json"), encoding="utf-8") as fh:
         return json.load(fh).get("binds") or {}
@@ -55,9 +222,9 @@ def binds() -> dict:
 def wait_new_group(before: set, timeout: float = 360) -> str:
     end = time.time() + timeout
     while time.time() < end:
-        new = [k for k in binds() if k not in before]
-        if new:
-            return new[0]
+        discover_groups(before)
+        if CREATED_TEST_GROUPS:
+            return next(iter(CREATED_TEST_GROUPS))
         time.sleep(3)
     return ""
 
@@ -76,7 +243,7 @@ def _new_session(dm: str, tool: str, name: str, first: str) -> tuple:
     """发 /ns 工具 名字 路径 + 第一句话，返回 (新群 chat_id, 失败原因)。"""
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
-    before = set(binds())
+    before = expect_group(tool, name)
     if not send(dm, f"/ns {tool} {name} {path}"):
         return "", "发 /ns 失败"
     time.sleep(6)
@@ -135,6 +302,23 @@ def case_group_relay(dm: str) -> tuple:
     return True, "群里两轮都回了"
 
 
+def case_overview(dm: str) -> tuple:
+    before = messages(dm, 10)
+    if not before or not send(dm, "/sessions"):
+        return False, "无法读取私聊基线或发送会话总览命令"
+    seen = {msg["message_id"] for msg in before}
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        for msg in messages(dm, 10):
+            if msg["message_id"] in seen or msg.get('sender', {}).get('sender_type') != 'app':
+                continue
+            body = msg.get('content') or ''
+            if all(word in body for word in ('电脑上的会话', '最近活动优先', '只看已打开', 'Claude', 'Codex', 'opencode', '下一页')):
+                return True, '新总览卡包含三家工具、已打开筛选和翻页'
+        time.sleep(2)
+    return False, '未回读到符合预期的新总览卡'
+
+
 def case_find(dm: str) -> tuple:
     """5.7：/find 关键字 ⇒ 列出命中的会话。"""
     send(dm, "/find lr-")
@@ -160,19 +344,20 @@ def _red_png(path: str) -> None:
 
 
 def _upload_image_as_bot(path: str) -> str:
-    """林森的用户授权没有 im:resource:upload ⇒ 用 bot 身份上传拿 image_key，再以林森身份发进群。"""
-    out = subprocess.run(["lark-cli", "im", "images", "create", "--as", "bot", "--data", '{"image_type":"message"}',
-                          "--file", f"image={path}", "--format", "json"], capture_output=True, text=True, timeout=60)
-    try:
-        return str((json.loads(out.stdout or "{}").get("data") or {}).get("image_key") or "")
-    except json.JSONDecodeError:
-        return ""
+    """用建群服务本身上传测试图，避免误用 CLI 的另一机器人。"""
+    import lark_oapi as lark_sdk
+    from bridge.fleet.brand_icons import lark_uploader
+
+    config = service_config()
+    client = lark_sdk.Client.builder().app_id(config['app_id']).app_secret(config['app_secret']).build()
+    with open(path, 'rb') as stream:
+        return lark_uploader(client)('regression', stream.read()) or ''
 
 
 def _new_session_args(dm: str, tool: str, name: str, extra: str, first: str) -> tuple:
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
-    before = set(binds())
+    before = expect_group(tool, name)
     if not send(dm, f"/ns {tool} {name} {path} {extra}".strip()):
         return "", "发 /ns 失败"
     time.sleep(6)
@@ -445,7 +630,7 @@ def case_ns_one_line(dm: str) -> tuple:
     name = "lr-oneline-" + time.strftime("%H%M%S")
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
-    before = set(binds())
+    before = expect_group('codex', name)
     # 🔴 2026-12-06：上游模型列表里已经没有 gpt-6-luna（服务会照实提醒并用默认），这条用例测的是
     # 「一句话开法带上模型和强度」，所以换成列表里还在的 sol。
     if not send(dm, f"/ns codex {name} {path} sol high 回归测试，只回复 LR-ONE-OK"):
@@ -458,8 +643,9 @@ def case_ns_one_line(dm: str) -> tuple:
         return False, f"群名不对：{gname}"
     if not wait_bot(chat, "LR-ONE-OK", timeout=240):
         return False, "群里没等到 LR-ONE-OK"
-    if not any("gpt-6-sol" in t and "高" in t for t in bot_texts(chat)):
-        return False, "状态卡没写 gpt-6-sol / 高"
+    import re
+    if not any(re.search(r'gpt-\d+(?:\.\d+)?-sol / 高', text) for text in bot_texts(chat)):
+        return False, "状态卡没写当前 Sol 模型 / 高"
     return True, gname
 
 
@@ -484,7 +670,7 @@ def case_session_perm(dm: str) -> tuple:
     name = "lr-perm-" + time.strftime("%H%M%S")
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
-    before = set(binds())
+    before = expect_group('codex', name)
     if not send(dm, f"/ns codex {name} {path} -- 在当前目录创建 a.txt 内容 A，完成后只回复 LR-PERM-A"):
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
@@ -535,10 +721,9 @@ def case_menu_m(dm: str) -> tuple:
         time.sleep(3)
     if not ok_dm:
         return False, "私聊 60 秒内没收到 /h 常用功能卡"
-    groups = binds()
-    chat = next(iter(sorted(groups, key=lambda c: groups[c].get("created_at", 0), reverse=True)), "")
-    if not chat:
-        return False, "没有会话群可测"
+    chat, why = _new_session(dm, 'claude', 'lr-menu-' + secrets.token_hex(4), '回归测试，只回复 LR-MENU')
+    if not chat or not wait_bot(chat, 'LR-MENU'):
+        return False, why or '测试群未就绪'
     if not send(chat, "/h"):
         return False, "会话群发 /h 失败"
     end = time.time() + 60
@@ -582,7 +767,7 @@ def case_steer_first_turn(dm: str) -> tuple:
     name = "lr-fsteer-" + tag
     path = os.path.join(WORK, name)
     os.makedirs(path, exist_ok=True)
-    before = set(binds())
+    before = expect_group('claude', name)
     send(dm, "/cancel")
     time.sleep(4)
     if not send(dm, f"/ns claude {name} {path}"):
@@ -710,18 +895,21 @@ def case_toolbar_codex(dm: str) -> tuple:
     return False, f"群上的按钮 {len(got)} 个，应有 {len(want)} 个"
 
 
+def service_config():
+    import tomllib
+
+    with open(os.path.join(HOME, 'config.toml'), 'rb') as stream:
+        config = tomllib.load(stream)
+    return {**config, **config.get('feishu', {})}
+
+
 def _service_groups():
     """用服务自己的应用建群。lark-cli 的机器人是另一个应用，拿林森的 open_id 去建群会报
     99992361「open_id cross app」（2026-12-06 实测），所以这里借服务的 GroupSetup。"""
-    import tomllib
-
-    sys.path.insert(0, os.path.join(HOME, "current"))
     from bridge.fleet.groupsetup import GroupSetup
 
-    with open(os.path.join(HOME, "config.toml"), "rb") as fh:
-        cfg = tomllib.load(fh)
-    fs = cfg.get("feishu") or cfg
-    owner = next(iter(cfg.get("owner_open_ids") or fs.get("owner_open_ids") or []), "")
+    fs = service_config()
+    owner = next(iter(fs.get('owner_open_ids') or []), '')
     return GroupSetup(fs["app_id"], fs["app_secret"]), owner
 
 
@@ -736,6 +924,7 @@ def _ceo_group(dm: str, name: str) -> tuple:
     chat, code, msg = client.create(name, owner)
     if not chat:
         return "", f"建群失败 code={code} {msg}"
+    register_test_group(chat, name)
     time.sleep(4)
     if not send(chat, "/ceo 群"):
         return "", "发 /ceo 群失败"
@@ -784,6 +973,7 @@ def case_ceo_status_role(dm: str) -> tuple:
 
 
 CASES = {
+    "overview": case_overview,
     "ceo_role": case_ceo_role,
     "ceo_status_role": case_ceo_status_role,
     "toolbar_codex": case_toolbar_codex,
@@ -812,21 +1002,58 @@ CASES = {
 }
 
 
+def case_group_probe(dm):
+    verified_owner()
+    app_id = service_config()['app_id']
+    senders = {msg['sender']['id'] for msg in messages(dm) if msg.get('sender', {}).get('sender_type') == 'app'}
+    if senders != {app_id} or (group_info(dm).get('data') or {}).get('chat_mode') != 'p2p':
+        return False, '私聊与运行中的服务身份不匹配，停止建群'
+    client, owner = _service_groups()
+    name = 'SN·回归·CEO群解散验证·' + secrets.token_hex(6)
+    chat, code, _ = client.create(name, owner)
+    if not chat or code:
+        return False, f'预检建群失败 code={code}'
+    register_test_group(chat, name)
+    return True, '建群与解散回读'
+
+
 def main(argv: list) -> int:
     dm = os.environ.get("SN_DM_CHAT", "")
     if not dm.startswith("oc_"):
         print("先设置 SN_DM_CHAT（林森和 Her remote · Pro 的私聊 chat_id）")
         return 2
-    names = argv or list(CASES)
+    if any(key not in CASES and key != 'group_probe' for key in argv):
+        return 2
+    with open(PENDING_GROUPS_PATH + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return run_cases(dm, argv or list(CASES))
+
+
+def run_cases(dm, names):
+    GROUP_CLEANUP_FAILURES.clear()
+    cleanup(pending_test_groups())
+    if GROUP_CLEANUP_FAILURES:
+        print("清理上次遗留测试群失败；为避免继续堆积，本轮未启动：" +
+              ", ".join(chat for chat, _ in GROUP_CLEANUP_FAILURES), flush=True)
+        return 1
+    runs = [key for key in names if key != 'group_probe']
+    if set(names) - {'overview', 'find', 'term_stop', 'steer_dm', 'ns_card'}:
+        runs.insert(0, 'group_probe')
     failed = 0
-    for key in names:
+    for key in runs:
         try:
-            ok, note = CASES[key](dm)
+            with test_group_scope():
+                ok, note = (case_group_probe if key == 'group_probe' else CASES[key])(dm)
         except Exception as exc:  # noqa: BLE001
             ok, note = False, f"异常：{exc}"
+        if GROUP_CLEANUP_FAILURES or pending_test_groups():
+            print('清理未通过，停止后续用例，待核验：' + ', '.join(pending_test_groups()), flush=True)
+            return 1
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {key}: {note}", flush=True)
-    print(f"共 {len(names)} 条，失败 {failed} 条")
+        if key == 'group_probe' and not ok:
+            return 1
+    print(f"共 {len(runs)} 条（含预检如有），失败 {failed} 条")
     return 1 if failed else 0
 
 

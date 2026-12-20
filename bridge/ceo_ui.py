@@ -208,7 +208,10 @@ class CeoUIMixin:
         from . import workspace as workspace_mod
 
         policy = self.policy
-        dirs = workspace_mod.recent_repos(policy, "", 8)
+        ceo = getattr(self, 'ceo', None)
+        duty = ceo.duty_roles() if ceo is not None else ()
+        required = {project for role in duty for project in role.projects}
+        dirs = workspace_mod.recent_repos(policy, '', 8, include=required)
         return [(d, workspace_mod.short_name(d, policy)) for d in dirs]
 
     def _send_ceo_task_card(self, scope: str, chat_id: str) -> None:

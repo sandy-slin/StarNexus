@@ -22,20 +22,12 @@ logger = logging.getLogger("feishu-bridge.fleet")
 
 TOOL_LABELS = {"claude": "Claude", "codex": "Codex", "cursor": "Cursor", "opencode": "opencode"}
 DEFAULT_TIMEOUT_SEC = 1.2  # 本机实测三家各自 50~270ms；留余量但总览要 < 1.5 秒
-# 每家读多少个历史会话（在跑 / 等你的另算，全读）。第 28 轮从 6 提到 30：总览「还有 N 个，点开看全部」
-# 要真能列出来，读 6 个时 Codex / Cursor 那组点开也只有 6 行。本机实测三家读 30 个各 70~200ms，
-# 在 DEFAULT_TIMEOUT_SEC 之内；总览卡本身每组仍只列 MAX_ROWS_PER_TOOL 行，卡不会变大。
 RECENT_PER_TOOL = 30
-# 🔴 2026-11-06：**「等你」排第一**，排在「在跑」前面。
-# 原来是 running 在前、waiting 在后，而总览每组只列 8 行 ⇒ 实测 10 个在跑 + 2 个等你时，
-# 列出来的 8 行全是 🟢，两个在等主人的会话被压进「还有 11 个更早的没列出来」里 ——
-# 恰恰是主人掏出手机最想找的那一类（它卡住了、在等我点头）。在跑的不用他管，等他的才要他管。
-_STATUS_RANK = {"waiting": 0, "running": 1, "idle": 2, "stopped": 3, "unknown": 4}
 
 
 @dataclass
 class Overview:
-    sessions: list = field(default_factory=list)  # 全部（在跑的在前），跨三家
+    sessions: list = field(default_factory=list)
     notes: list = field(default_factory=list)  # 哪家读不到 / 超时，一家一句
     took_sec: float = 0.0
     at: float = 0.0
@@ -56,9 +48,8 @@ class Overview:
         return len(self.running)
 
 
-def _sort_key(sess: Session) -> tuple:
-    live = bool(sess.pids) or sess.status in ("running", "waiting")
-    return (not live, _STATUS_RANK.get(sess.status, 9), -(sess.updated_at or 0))
+def activity_key(sess: Session) -> tuple:
+    return (-sess.updated_at, sess.tool, sess.id)
 
 
 class Fleet:
@@ -126,7 +117,7 @@ class Fleet:
             out.ok_tools.append(tool)
             if note:
                 out.notes.append(f"{label}：{note}")
-        out.sessions.sort(key=_sort_key)
+        out.sessions.sort(key=activity_key)
         out.took_sec = time.monotonic() - started
         return out
 

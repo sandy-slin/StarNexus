@@ -46,6 +46,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable, Iterable, Optional
 
 from .model import (
@@ -323,6 +324,13 @@ def _tail_titles(path: str, info: dict) -> None:
     for rec in records:
         _take_titles(rec, info)
     info["last_turn"], info["last_turn_at"] = _last_turn(records)
+    info["activity_at"] = _activity_at(records)
+
+
+def _activity_at(records: list) -> float:
+    return max((_iso_to_epoch(record.get("timestamp")) for record in records
+                if record.get("type") in ("user", "assistant")
+                and not record.get("isSidechain") and not record.get("isMeta")), default=0.0)
 
 
 def _turn_mark(rec: dict) -> Optional[tuple]:
@@ -600,8 +608,8 @@ class ClaudeAdapter(Adapter):
                     return path
         return ""
 
-    def _recent_jsonls(self, want: int) -> list:
-        """所有项目目录下的 `<uuid>.jsonl`（只看一层，子 agent 在子目录里）按 mtime 倒序取 want 个。"""
+    def _recent_jsonls(self) -> list:
+        """返回 Claude 文件活动时间初筛；最终会按会话消息时间重排。"""
         found = []
         for folder in self._project_dirs():
             try:
@@ -620,7 +628,7 @@ class ClaudeAdapter(Adapter):
                     continue
                 found.append((mtime, name[:-6], entry.path))
         found.sort(reverse=True)
-        return found[:want]
+        return found
 
     # ---------- 能不能发 ----------
 
@@ -710,7 +718,7 @@ class ClaudeAdapter(Adapter):
                 out.append(self._running_session(sid, items, table))
             except Exception as exc:
                 self.last_error = friendly_error(exc, "有个 Claude 会话读不出来")
-        out.sort(key=lambda s: (_STATUS_RANK.get(s.status, 9), -s.updated_at))
+        out.sort(key=lambda session: (-session.updated_at, session.id))
         return out
 
     def _running_session(self, sid: str, items: list, table: ProcTable) -> Session:
@@ -721,13 +729,14 @@ class ClaudeAdapter(Adapter):
         owner = next((o for o in ("terminal", "app", "unknown", "bridge") if o in present), "unknown")
         recs = [h["rec"] for h in items if h["rec"]]
         cwd = next((r.get("cwd") for r in recs if isinstance(r.get("cwd"), str) and r.get("cwd")), "")
-        updated = 0.0
-        for r in recs:
-            updated = max(updated, _ms_to_epoch(r.get("updatedAt")), _ms_to_epoch(r.get("statusUpdatedAt")))
+        start_updated = max((_ms_to_epoch(r.get("startedAt")) for r in recs), default=0.0)
         path = self._jsonl_path(sid, include_bridge=True)
-        if path:
+        records = _read_tail(path, TITLE_TAIL_BYTES)[0] if path else []
+        activity = _activity_at(records)
+        updated = activity or start_updated or max((_ms_to_epoch(r.get("updatedAt")) for r in recs), default=0.0)
+        if path and not updated:
             try:
-                updated = max(updated, os.path.getmtime(path))
+                updated = os.path.getmtime(path)
             except OSError:
                 pass
         title = self._running_title(recs, path)
@@ -748,7 +757,7 @@ class ClaudeAdapter(Adapter):
         pending = self._pending_for(path) if status == "waiting" else None
         # 第 32 轮：开着但闲着的（终端里跑完一轮停在那儿）⇒ 看最后一轮是跑完了还是报错了。
         # 在跑 / 等你的不读：那两个状态排在前面，读了也不显示。
-        last_turn, last_turn_at = self._last_turn_for(path) if status == "idle" else ("", 0.0)
+        last_turn, last_turn_at = _last_turn(records) if status == "idle" else ("", 0.0)
         can_relay, why_relay = self._relay_capability(items, owner, status)
         if can_relay:
             # 卡片上要显示「正在和谁说话」，而 relay 的地址就是这个 name
@@ -763,18 +772,6 @@ class ClaudeAdapter(Adapter):
             can_relay=can_relay, why_not_relay=why_relay, extra=extra, pending=pending,
             last_turn=last_turn, last_turn_at=last_turn_at,
         )
-
-    @staticmethod
-    def _last_turn_for(path: str) -> tuple:
-        """jsonl 尾巴 → 最后一轮怎么结束的；读不到 / 出任何错 ⇒ ("", 0)（卡上不标，同 `_pending_for`）。"""
-        if not path:
-            return "", 0.0
-        try:
-            records, _ = _read_tail(path, TITLE_TAIL_BYTES)
-            return _last_turn(records)
-        except Exception:  # noqa: BLE001
-            logger.debug("读最后一轮失败 path=%s", path, exc_info=True)
-            return "", 0.0
 
     @staticmethod
     def _pending_for(path: str) -> Optional[PendingAsk]:
@@ -837,7 +834,7 @@ class ClaudeAdapter(Adapter):
     # ---------- list ----------
 
     def list(self, limit: int = 20) -> list:
-        """活的在前，再按 jsonl 的 mtime 补最近的历史会话。App 里归档了的不列。"""
+        """列出打开的会话和最近的历史会话，按活动时间倒序。"""
         limit = max(int(limit or 0), 0)
         if limit == 0:
             return []
@@ -857,14 +854,14 @@ class ClaudeAdapter(Adapter):
             app = {}
             errors.append(friendly_error(exc, "读不到 Claude App 的会话标题"))
         try:
-            recent = self._recent_jsonls(limit + len(seen) + 10)
+            recent = self._recent_jsonls()
         except Exception as exc:
             recent = []
             errors.append(friendly_error(exc, "读不到 Claude 历史会话"))
         policy = self._get_policy()
-        added = 0
+        history = []
         for mtime, sid, path in recent:
-            if added >= history_budget:
+            if len(history) == history_budget and mtime < history[-1].updated_at:
                 break
             if sid in seen:
                 continue
@@ -877,14 +874,16 @@ class ClaudeAdapter(Adapter):
                     seen.add(sid)
                     continue
                 if ps_failed and sess.can_send:
-                    sess.can_send = False
-                    sess.why_not_send = WHY_SEND_UNKNOWN
-                out.append(sess)
-                added += 1
+                    sess = replace(sess, can_send=False, why_not_send=WHY_SEND_UNKNOWN)
+                history.append(sess)
+                history.sort(key=lambda session: (-session.updated_at, session.id))
+                del history[history_budget:]
             except Exception as exc:
                 errors.append(friendly_error(exc, "有个 Claude 历史会话读不出来"))
             seen.add(sid)
         self.last_error = "；".join(e for e in errors if e)
+        out.extend(history)
+        out.sort(key=lambda session: (-session.updated_at, session.id))
         return out
 
     def _history_session(self, sid: str, path: str, mtime: float, meta: Optional[dict], policy: Any) -> Optional[Session]:
@@ -904,7 +903,7 @@ class ClaudeAdapter(Adapter):
             extra["app_status"] = meta["status_category"]
         return Session(
             tool=TOOL, surface="app" if is_app else "cli", id=sid, title=short_title(title), cwd=cwd,
-            status="idle", owner="none", updated_at=mtime,
+            status="idle", owner="none", updated_at=info.get("activity_at") or mtime,
             can_send=not why, why_not_send=why, can_stop=False, why_not_stop=WHY_STOP_IDLE, extra=extra,
             last_turn=info.get("last_turn", ""), last_turn_at=info.get("last_turn_at", 0),
         )

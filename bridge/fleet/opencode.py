@@ -140,13 +140,21 @@ class OpencodeAdapter(Adapter):
                        why_not_stop="" if own else "它现在没有在跑从手机上发的任务，没有可停的。")
 
     def list(self, limit: int = 20) -> list:
+        self.last_error = ""
         conn = self._conn()
         if conn is None:
             return []
         try:
-            rows = conn.execute(
-                "select id, title, directory, time_updated from session_v2 where parent_id is null "
-                "order by time_updated desc limit ?", (int(limit),)).fetchall()
+            active = sorted({job.session_id for job in self.jobs.jobs(tool=TOOL) if is_session_id(job.session_id)})
+            query = "select id, title, directory, time_updated from session_v2 where parent_id is null"
+            order = " order by time_updated desc, id"
+            if active:
+                slots = ','.join('?' for _ in active)
+                history = query + f" and id not in ({slots})" + order + " limit ?"
+                combined = f"select * from ({history}) union all " + query + f" and id in ({slots})" + order
+                rows = conn.execute(combined, (*active, int(limit), *active)).fetchall()
+            else:
+                rows = conn.execute(query + order + " limit ?", (int(limit),)).fetchall()
         except sqlite3.Error as exc:
             self.last_error = friendly_error(exc, "读 opencode 会话失败")
             return []
