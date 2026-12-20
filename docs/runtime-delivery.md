@@ -11,6 +11,13 @@
 7. 按 [`computer-use.md`](computer-use.md) 做真实验收，按 [`menu-update.md`](menu-update.md) 做菜单验收。
 8. 跑真机回归 `SN_DM_CHAT=<林森和 Her remote · Pro 的私聊 chat_id> python3 -u tests/live/live_regression.py`：以林森身份经 lark-cli 发命令、读回群消息判定，覆盖新建 Claude / Codex 会话、群里接着聊、/find。要在前台跑（后台跑会随 shell 退出被杀掉）；它只证明服务端结果，卡片点按和客户端画面仍按第 7 步用 Computer Use 复核。
 
+## 测试群收尾
+
+- 需要建群的用例先自动跑 `group_probe`，也可单独指定此用例。确认目标私聊与服务应用一致，由服务建一个随机命名的临时群，再用 CLI 用户身份解散并回读；未通过就停止，先解决权限或调用方式。仅查总览无需建群。
+- 真实测试（含 Computer Use）必须放在 `test_group_scope()` 内，建群前用 `expect_group` 指定工具与测试项目；直接创建的临时群用 `register_test_group(chat, name)` 登记。CEO 子群按测试主群、任务、会话和新增绑定关联。不按前缀清理并行群、旧群或业务群。
+- 用例结束无论成功或失败都在 `finally` 中核对登记的精确名称、普通内群、仅一名用户且本人是群主。解散后聊天记录不保留。成功回读 `dissolved` / `dissolved_save` 或明确错误码 232009 才算通过，不能把无权访问当已解散。
+- 运行时独占锁；`~/.carher-feishu-agent/test-groups-pending.json` 原子保存已登记的 ID 和群名，重跑先处理未完成记录。无法核验立即停止，不覆盖运行中的绑定文件。CEO 本地 E2E 不建飞书群。
+
 ## 不让安装包覆盖仓库代码
 
 本机运行目录只装仓库里已提交的版本（`releases/` + `current`），不走安装包。`~/.carher-feishu-agent/.local-deploy` 存在时，自动更新一律跳过（`bridge/selfupdate.py`）。2026-11-17 04:43 发生过一次：自动更新装回 20261116 的旧包，覆盖了已修好的 `codex queue` 参数等改动，群里发给 Codex 的消息全部失败。这个标记文件不要删；每次同步后核对一次关键文件里的新函数还在。升级只走 GitHub 标签，见 [`selfupgrade.md`](selfupgrade.md)。
