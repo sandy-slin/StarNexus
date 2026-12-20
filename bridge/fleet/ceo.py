@@ -146,6 +146,17 @@ class ClaudeBrain:
         self.run = run
 
     def ask(self, prompt: str, schema: dict) -> dict:
+        try:
+            return self._ask_once(prompt, schema)
+        except json.JSONDecodeError as exc:
+            if schema is not PLAN_SCHEMA:
+                raise BrainError('CEO 大脑没按格式回答') from exc
+        try:
+            return self._ask_once(prompt + '\n仅返回符合指定 JSON Schema 的任务分工，不要附带解释或代码围栏。', schema)
+        except json.JSONDecodeError as exc:
+            raise BrainError('CEO 大脑没按格式回答') from exc
+
+    def _ask_once(self, prompt: str, schema: dict) -> dict:
         argv = [self.claude_bin, "-p", " " + prompt, "--output-format", "json",
                 "--json-schema", json.dumps(schema, ensure_ascii=False),
                 "--tools", "", "--no-session-persistence", "--setting-sources", "",
@@ -170,10 +181,10 @@ class ClaudeBrain:
             raise BrainError(_clip(data.get("result") or "CEO 大脑报错", 200))
         out = data.get("structured_output")
         if not isinstance(out, dict):
-            try:
-                out = json.loads(data.get("result") or "")
-            except ValueError as exc:
-                raise BrainError("CEO 大脑没按格式回答") from exc
+            raw = data.get('result')
+            if not isinstance(raw, str) or proc.returncode:
+                raise BrainError('CEO 大脑没按格式回答')
+            out = json.loads(raw)
         if not isinstance(out, dict):
             raise BrainError("CEO 大脑没按格式回答")
         return out
