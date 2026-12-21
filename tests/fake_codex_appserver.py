@@ -55,6 +55,8 @@ while True:
     log.append({"method": method, "params": params})
     if method == "initialize":
         emit({"id": rid, "result": {"userAgent": "fake"}})
+    elif method == 'thread/start':
+        emit({'id': rid, 'result': {'thread': {'id': '01a1e5ac-c2b0-73d1-a2a8-19f6b86ff354'}}})
     elif method == "thread/resume":
         emit({"id": rid, "result": {"thread": {"id": params["threadId"]}}})
     elif method == "turn/start":

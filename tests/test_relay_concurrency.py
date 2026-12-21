@@ -133,6 +133,29 @@ class DeliverNoWaitTest(unittest.TestCase):
             jsonl="/tmp/sn-none.jsonl", name="t", mode_class="bypass"))
         return relay
 
+    def test_steer_while_first_message_waits_for_reply(self):
+        relay = relay_mod.Relay(SimpleNamespace(), courier=mock.Mock())
+        waiting = threading.Event()
+        release = threading.Event()
+        def wait_reply(*args):
+            waiting.set()
+            release.wait(4)
+            return 'done'
+
+        relay._wait_reply = wait_reply
+        relay._deliver_locked = mock.Mock(side_effect=[('path', 1), ActionResult(True, 'ok', SID_A, delivered=True)])
+        worker = threading.Thread(target=relay.send, args=(SID_A, '原任务'))
+        worker.start()
+        try:
+            self.assertTrue(waiting.wait(2))
+            with mock.patch.object(relay_mod, 'DELIVER_LOCK_WAIT_SEC', 0.1):
+                self.assertTrue(relay.deliver(SID_A, '补充').ok)
+                self.assertFalse(relay.send(SID_A, '普通并发').ok)
+                self.assertTrue(worker.is_alive())
+        finally:
+            release.set()
+            worker.join(2)
+
     def test_delivered_without_waiting_for_reply(self):
         relay = self.make()
         seen = {}

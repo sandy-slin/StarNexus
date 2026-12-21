@@ -250,6 +250,7 @@ class ActionResult:
     # 早已在会话里、对方可能已经动手了。原来一律显示「❌ 没发进去」⇒ 用户重发 ⇒
     # 在他真实的会话里重复执行一次（2026-11-04 体验审查）。起过子进程就算 delivered。
     delivered: bool = False
+    uncertain: bool = False
 
 
 @dataclass(frozen=True)

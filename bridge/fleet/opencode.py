@@ -41,7 +41,7 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,95}$")
 SQLITE_TIMEOUT_SEC = 1.0
 DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 STOPPED_BY_OWNER = "这一轮已按你的要求停下。会话还在，直接说下一句就能接着聊。"
-STEER_OK = "↪️ 已插进正在跑的这一轮，它做完手上这一步就会看到。"
+STEER_OK = "↪️ 已插进正在跑的这一轮。OpenCode 已接收，执行结果以最终回复为准。"
 WHY_STEER_NOT_RUNNING = "这一轮已经结束或不是从飞书起的，插不进去。"
 SERVICE_START_BACKOFF_SEC = 300.0
 # 2026-11-17 实测：opencode 自己的默认模型（当时是 grok-4.6）走一次工具调用要 4~8 分钟；
@@ -346,7 +346,7 @@ class OpencodeAdapter(Adapter):
 
     def start(self, cwd: str, text: str, timeout: float = 600, mode: Optional[str] = "trusted",
               model: str = "", on_pid: Optional[Callable[[int], None]] = None, effort: str = "",
-              approval_dir: str = "", fork_from: str = "") -> ActionResult:
+              approval_dir: str = "", fork_from: str = "", on_ready: Optional[Callable] = None) -> ActionResult:
         text = str(text or "").strip()
         if not text:
             return ActionResult(False, "要发的话是空的。", "")
@@ -356,6 +356,15 @@ class OpencodeAdapter(Adapter):
             return ActionResult(False, f"模型名不对：{short_title(model, 40)}", "")
         if fork_from and not is_session_id(fork_from):
             return ActionResult(False, "要复制的会话编号不对。", "")
+        if on_ready and not fork_from and not on_pid and self._service_up():
+            created = self._api('POST', '/api/session', {'location': {'directory': cwd}})
+            session = created.get('data') or created
+            sid = session.get('id') if isinstance(session, dict) else None
+            directory = (session.get('location') or {}).get('directory') if sid else None
+            if not is_session_id(sid) or not directory or os.path.realpath(directory) != os.path.realpath(cwd):
+                return ActionResult(False, 'OpenCode 未确认新会话或项目目录，未发送任务。')
+            return self.send(sid, text, timeout, mode, model, effort, approval_dir,
+                             on_ready=on_ready, expected_cwd=cwd)
         argv = self._argv(text, mode, model, sid=fork_from, fork=bool(fork_from))
         try:
             res, spawned = self._run(argv, cwd, timeout, "", on_pid)
@@ -367,7 +376,8 @@ class OpencodeAdapter(Adapter):
         return out
 
     def send(self, id: str, text: str, timeout: float = 600, mode: Optional[str] = None,
-             model: str = "", effort: str = "", approval_dir: str = "") -> ActionResult:
+             model: str = "", effort: str = "", approval_dir: str = "", *,
+             on_ready: Optional[Callable] = None, expected_cwd: str = '') -> ActionResult:
         if not is_session_id(id):
             return ActionResult(False, "会话编号不对，发不了。", str(id or ""))
         text = str(text or "").strip()
@@ -378,19 +388,38 @@ class OpencodeAdapter(Adapter):
         sess = self.find(id)
         if sess is None:
             return ActionResult(False, "找不到这个会话，可能已经删掉了。", id)
+        if expected_cwd and os.path.realpath(sess.cwd) != os.path.realpath(expected_cwd):
+            return ActionResult(False, 'OpenCode 返回了不同的项目目录，未发送任务。')
         if not sess.cwd or not os.path.isdir(sess.cwd):
             return ActionResult(False, "这个会话的项目目录不在了。", id)
         with self._send_guard:
             if id in self._sending:
                 return ActionResult(False, "手机上发的上一句还在跑，等它回来。", id)
             self._sending.add(id)
-        via_service = self._service_up()
+        via_service = bool(on_ready) or self._service_up()
         if via_service:
             with self._send_guard:
                 self._via_service.add(id)
         try:
             argv = self._argv(text, mode or "readonly", model, sid=id, standalone=not via_service)
-            res, spawned = self._run(argv, sess.cwd, timeout, id)
+            def ready(pid):
+                def wait_active():
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        with self._send_guard:
+                            if id not in self._sending:
+                                return
+                        active = self._api('GET', '/api/session/active', timeout=1)
+                        if id in (active.get('data') or {}):
+                            on_ready(id)
+                            return
+                        time.sleep(0.1)
+
+                # 🔴 不能在 on_spawn 里轮询：那会卡住启动回调（最多 3 秒），进程登记和「停下」都跟着慢。
+                threading.Thread(target=wait_active, daemon=True,
+                                 name=f"opencode-ready-{id[:8]}").start()
+
+            res, spawned = self._run(argv, sess.cwd, timeout, id, ready if on_ready else None)
         except Exception as exc:
             return ActionResult(False, friendly_error(exc, "没发出去"), id)
         finally:
@@ -417,14 +446,15 @@ class OpencodeAdapter(Adapter):
             return ActionResult(False, "要发的话是空的。", sid)
         if not is_session_id(sid) or not self.steerable(sid):
             return ActionResult(False, WHY_STEER_NOT_RUNNING, sid)
-        active = self._api("GET", "/api/session/active", timeout=10)
-        if sid not in (active.get("data") or {}):
+        active = self._api('GET', '/api/session/active', timeout=3)
+        if sid not in (active.get('data') or {}) or not self.steerable(sid):
             return ActionResult(False, WHY_STEER_NOT_RUNNING, sid)
         got = self._api("POST", f"/api/session/{sid}/prompt", {"text": text, "delivery": "steer"})
         data = got.get("data") if isinstance(got.get("data"), dict) else {}
-        if data.get("delivery") != "steer":
-            logger.info("opencode 插话 没插进 会话=%s", sid[:12])
-            return ActionResult(False, WHY_STEER_NOT_RUNNING, sid)
+        if data.get('delivery') == 'queue':
+            return ActionResult(False, 'OpenCode 已排队，没有插入当前轮。', sid, delivered=True)
+        if data.get('delivery') != 'steer':
+            return ActionResult(False, 'OpenCode 插话回执未确认，未自动重发。', sid, uncertain=True)
         logger.info("opencode 插话 写入 会话=%s 字数=%d", sid[:12], len(text))
         return ActionResult(True, STEER_OK, sid, delivered=True)
 

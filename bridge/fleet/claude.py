@@ -138,7 +138,7 @@ WHY_RELAY_OLD_VERSION = "这个会话的 Claude 版本还不支持从别处送�
 WHY_RELAY_SUSPENDED = "它在电脑上被挂起了（按过 Ctrl-Z），送进去不会有人理。到电脑上敲 fg 让它继续。"
 
 STOPPED_BY_OWNER = "这一轮已按你的要求停下。会话还在，直接说下一句就能接着聊。"
-STEER_OK = "↪️ 已插进正在跑的这一轮，它做完手上这一步就会看到。"
+STEER_OK = "↪️ 已插进正在跑的这一轮的输入流，尚未确认 Claude 已改向。"
 WHY_STEER_NOT_RUNNING = "这一轮已经结束或不是从飞书起的，插不进去。"
 WHY_STOP_TERMINAL = "终端里的会话只能在终端里停，从外面停会直接关掉整个会话。"
 # 和 WHY_SEND_APP 在详情卡上紧挨着出现 ⇒ 不再重复「这是 App 里的会话」，只说停的那一步
@@ -1064,14 +1064,16 @@ class ClaudeAdapter(Adapter):
         except Exception:  # noqa: BLE001 —— 插话失败一律退回排队，不丢话
             logger.exception("中途插话 走信使出错 会话=%s", sid[:8])
             return ActionResult(False, WHY_STEER_NOT_RUNNING, sid)
+        if got.uncertain or (not got.ok and got.delivered):
+            return got
         if not got.delivered:
             logger.info("中途插话 信使没送到 会话=%s", sid[:8])
             return ActionResult(False, WHY_STEER_NOT_RUNNING, sid)
         logger.info("中途插话 走信使送进 会话=%s 字数=%d", sid[:8], len(text))
-        return ActionResult(True, STEER_OK, sid, delivered=True)
+        return ActionResult(True, 'Claude 终端已收到，尚未确认是否在当前轮处理。', sid, delivered=True)
 
     def _run_streaming(self, sid: str, argv: list, text: str, timeout: float, cwd: str, env: dict,
-                       on_spawn: Callable[[int], None]) -> Any:
+                       on_spawn: Callable[[int], None], on_ready: Optional[Callable] = None) -> Any:
         """`claude -p --input-format stream-json` 跑一轮，返回和 `runner.run` 同形状的结果。
 
         - 第一句写进 stdin；跑的过程中 `steer()` 可以再写
@@ -1117,10 +1119,12 @@ class ClaudeAdapter(Adapter):
         timer.daemon = True
         timer.start()
         results: list = []
-        with self._live_guard:
-            self._live[sid] = live
         try:
             if live.write(text):
+                with self._live_guard:
+                    self._live[sid] = live
+                if on_ready:
+                    on_ready(sid)
                 for line in proc.stdout:
                     try:
                         event = json.loads(line)
@@ -1357,7 +1361,7 @@ class ClaudeAdapter(Adapter):
     def start(self, cwd: str, text: str, timeout: float = DEFAULT_SEND_TIMEOUT, policy: Any = None,
               approval_dir: str = "", model: str = "",
               on_pid: Optional[Callable[[int], None]] = None, effort: str = "",
-              fork_from: str = "", session_id: str = "") -> ActionResult:
+              fork_from: str = "", session_id: str = "", on_ready: Optional[Callable] = None) -> ActionResult:
         """在 `cwd` 新开一个会话，第一句是 `text`。`fork_from`：复制这个会话的上下文再开（`--resume X --fork-session`）。参数和 `send()` 同一套（档位、白名单、红线、审批钩子），
         只是把 `--resume <id>` 换成 `--session-id <新 uuid>`：id 由我们先定好，起进程前就能登记，
         这样「停下」和占用判断从第一秒起就认得它。
@@ -1413,7 +1417,7 @@ class ClaudeAdapter(Adapter):
             if callable(getattr(self.runner, "popen", None)):
                 # 1.8.0：第一轮也走流式 —— 还在跑时就能按 `sid` 插话
                 result = self._run_streaming(sid, argv, text, float(timeout or DEFAULT_SEND_TIMEOUT),
-                                             inside, env, on_spawn)
+                                             inside, env, on_spawn, on_ready)
             else:
                 result = self.runner.run(argv, timeout=float(timeout or DEFAULT_SEND_TIMEOUT), cwd=inside,
                                          env=env, on_spawn=on_spawn)

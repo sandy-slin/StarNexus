@@ -120,6 +120,10 @@ class FakeDaemon:
                     self._send(conn, {"jsonrpc": "2.0", "id": msg["id"],
                                       "result": {"codexHome": self.home}})
                     continue
+                if method == 'thread/loaded/list':
+                    loaded = [] if self.reply == 'private' else [TID]
+                    self._send(conn, {'id': msg['id'], 'result': {'data': loaded, 'nextCursor': None}})
+                    continue
                 if method == "thread/turns/list":
                     # 夹一条服务端事件：调用方必须跳过它，不能当成回执
                     self._send(conn, {"jsonrpc": "2.0", "method": "thread/event",
@@ -131,6 +135,9 @@ class FakeDaemon:
                     if self.reply == "ok":
                         self._send(conn, {"jsonrpc": "2.0", "id": msg["id"],
                                           "result": {"turnId": msg["params"]["expectedTurnId"]}})
+                    elif self.reply in ('missing', 'mismatch'):
+                        result = {} if self.reply == 'missing' else {'turnId': 'other-turn'}
+                        self._send(conn, {'id': msg['id'], 'result': result})
                     elif self.reply == "turn-ended":
                         self._send(conn, {"jsonrpc": "2.0", "id": msg["id"], "error": {
                             "code": -32600,
@@ -154,6 +161,24 @@ class FakeDaemon:
 class AppSteerTest(unittest.TestCase):
     """守护进程这条路：能插进去、几种插不进都安静退回。"""
 
+    def test_private_thread_with_historical_in_progress_is_not_steered(self):
+        server = FakeDaemon(reply='private')
+        self.addCleanup(server.close)
+        got = appsteer.steer(TID, '更正', codex_home=server.home, allow_start=False)
+        self.assertFalse(got.ok)
+        self.assertNotIn('turn/steer', [msg['method'] for msg in server.seen])
+        self.assertIn('未加载', got.why)
+
+    def test_no_automatic_resend_after_unconfirmed_write(self):
+        for mode in ('missing', 'mismatch', 'drop'):
+            with self.subTest(mode=mode):
+                server = FakeDaemon(reply=mode)
+                self.addCleanup(server.close)
+                got = appsteer.steer(TID, '更正', codex_home=server.home, allow_start=False)
+                self.assertFalse(got.ok)
+                self.assertTrue(got.uncertain)
+                self.assertEqual(sum(msg['method']=='turn/steer' for msg in server.seen), 1)
+
     def test_steers_into_running_turn(self):
         server = FakeDaemon()
         self.addCleanup(server.close)
@@ -166,7 +191,7 @@ class AppSteerTest(unittest.TestCase):
         self.assertEqual(sent["params"]["input"][0]["text"], "改一下方向")
 
     def test_picks_the_in_progress_turn(self):
-        server = FakeDaemon(turns=(("turn-old", "completed"), ("turn-now", "inProgress")))
+        server = FakeDaemon(turns=(("turn-now", "inProgress"), ("turn-old", "completed")))
         self.addCleanup(server.close)
         got = appsteer.steer(TID, "x", codex_home=server.home, allow_start=False)
         self.assertTrue(got.ok, got.why)
@@ -306,7 +331,8 @@ class ClaudeSteerViaRelayTest(unittest.TestCase):
             deliver=mock.Mock(return_value=ActionResult(True, "已送进", SID, delivered=True)))
         got = claude_adapter(relay).steer(SID, "改方向")
         self.assertTrue(got.ok)
-        self.assertEqual(got.text, STEER_OK)
+        self.assertIn('终端已收到', got.text)
+        self.assertNotIn('已插进', got.text)
         self.assertEqual(relay.deliver.call_args[0][:2], (SID, "改方向"))
 
     def test_not_relayable_falls_back(self):

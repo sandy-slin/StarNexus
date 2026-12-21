@@ -39,6 +39,8 @@ class FakeRunner:
             return res("http://127.0.0.1:49374\n" if self.service else "", 0 if self.service else 1)
         if argv[1] == "api":
             method, path = argv[2], argv[3]
+            if method == 'POST' and path == '/api/session':
+                return res(json.dumps({'data': {'id': SID, 'location': {'directory': '/tmp'}}}))
             if path == "/api/session/active":
                 return res(json.dumps({"data": {SID: {}} if self.active else {}}))
             if path.endswith("/prompt"):
@@ -78,6 +80,61 @@ def send_in_background(ad):
 class OpencodeSteerTest(unittest.TestCase):
     def test_caps(self):
         self.assertTrue(can("opencode", "steer"))
+
+    def test_new_session_uses_validated_directory_and_active_service(self):
+        runner = FakeRunner()
+        control = adapter(runner)
+        ready = threading.Event()
+        ids = []
+        def started(sid):
+            ids.append(sid)
+            ready.set()
+
+        worker = threading.Thread(target=lambda: control.start('/tmp', '原任务', on_ready=started, mode='readonly'))
+        worker.start()
+        try:
+            self.assertTrue(ready.wait(2))
+            self.assertEqual(ids, [SID])
+            self.assertTrue(control.steer(SID, '补充').ok)
+            command = next(argv for argv in runner.calls if argv[1] == 'run')
+            self.assertIn(SID, command)
+            self.assertNotIn('--standalone', command)
+            self.assertNotIn('--auto', command)
+        finally:
+            runner.release.set()
+            worker.join(3)
+
+    def test_new_session_rejects_wrong_project_before_prompt(self):
+        runner = FakeRunner()
+        result = adapter(runner).start('/', '请勿发送', on_ready=lambda sid: self.fail('unexpected'))
+        self.assertFalse(result.ok)
+        self.assertFalse(any(argv[1] == 'run' for argv in runner.calls))
+
+    def test_spawn_callback_is_not_blocked_by_active_probe(self):
+        import time as _time
+
+        runner = FakeRunner()
+        ad = adapter(runner)
+        slow = {'api': ad._api}
+
+        def api(method, path, data=None, timeout=30):
+            if path == '/api/session/active':
+                _time.sleep(1.5)
+            return slow['api'](method, path, data, timeout)
+
+        ad._api = api
+        ready = threading.Event()
+        box = {}
+        worker = threading.Thread(target=lambda: box.update(out=ad.send(SID, '原任务', mode='readonly',
+                                                                         on_ready=lambda sid: ready.set())))
+        worker.start()
+        try:
+            # 启动回调必须在 1 秒内返回（探针慢也不能卡住进程登记和「停下」）
+            self.assertTrue(runner.running.wait(1))
+            self.assertTrue(ready.wait(4))
+        finally:
+            runner.release.set()
+            worker.join(5)
 
     def test_send_uses_service_and_steer_lands(self):
         runner = FakeRunner()
@@ -123,7 +180,10 @@ class OpencodeSteerTest(unittest.TestCase):
         ad = adapter(runner)
         th, _ = send_in_background(ad)
         self.assertTrue(runner.running.wait(3))
-        self.assertFalse(ad.steer(SID, "x").ok)
+        result = ad.steer(SID, 'x')
+        self.assertFalse(result.ok)
+        self.assertTrue(result.delivered)
+        self.assertIn('已排队', result.text)
         runner.release.set()
         th.join(5)
 

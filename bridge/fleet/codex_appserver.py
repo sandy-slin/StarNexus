@@ -35,6 +35,10 @@ class RpcError(Exception):
     pass
 
 
+class Unconfirmed(RpcError):
+    """请求可能已写入，不能自动再发。"""
+
+
 class AppServer:
     """一个 app-server 子进程的 JSON-RPC 客户端。请求可以从任何线程发；通知进 `events`。"""
 
@@ -118,14 +122,14 @@ class AppServer:
         if not self._write({"id": rid, "method": method, "params": params}):
             with self._plock:
                 self._pending.pop(rid, None)
-            raise RpcError("Codex 进程已经退出")
+            raise Unconfirmed("Codex 进程已经退出")
         if not box["done"].wait(timeout):
             with self._plock:
                 self._pending.pop(rid, None)
-            raise RpcError(f"{method} 超时")
+            raise Unconfirmed(f"{method} 超时")
         msg = box["msg"]
         if msg is None:
-            raise RpcError("Codex 进程已经退出")
+            raise Unconfirmed("Codex 进程已经退出")
         if "error" in msg:
             err = msg.get("error") or {}
             raise RpcError(str(err.get("message") if isinstance(err, dict) else err))
@@ -162,13 +166,15 @@ class LiveTurn:
         try:
             res = self.server.request("turn/steer", {"threadId": self.thread_id, "expectedTurnId": self.turn_id,
                                                      "input": [_text(text)]}, timeout=STEER_RPC_TIMEOUT_SEC)
+        except Unconfirmed:
+            raise
         except RpcError as exc:
             logger.info("Codex 插话没插进 会话=%s 原因=%s", self.thread_id[:8], str(exc)[:120])
             return False
-        ok = str(res.get("turnId") or "") == self.turn_id
-        if ok:
-            self.steered += 1
-        return ok
+        if not isinstance(res, dict) or res.get('turnId') != self.turn_id:
+            raise Unconfirmed('Codex 未返回相同轮次')
+        self.steered += 1
+        return True
 
     def interrupt(self) -> bool:
         if not self.open():
@@ -202,12 +208,21 @@ def run_turn(proc: Any, thread_id: str, text: str, *, cwd: str, sandbox: str = "
     try:
         server.request("initialize", {"clientInfo": CLIENT_INFO})
         server.notify("initialized")
-        params: dict = {"threadId": thread_id, "cwd": cwd, "approvalPolicy": "never"}
+        params: dict = {"cwd": cwd, "approvalPolicy": "never"}
         if sandbox:
             params["sandbox"] = sandbox
         if bypass_hook_trust:
             params["config"] = {"bypass_hook_trust": True}
-        server.request("thread/resume", params)
+        if thread_id:
+            server.request('thread/resume', {**params, 'threadId': thread_id})
+        else:
+            if model:
+                params['model'] = model
+            started = server.request('thread/start', params)
+            thread_id = str((started.get('thread') or {}).get('id') or '')
+            if not thread_id:
+                return TurnOutcome(failure='Codex 没有返回新会话编号')
+            live.thread_id = thread_id
         turn_params: dict = {"threadId": thread_id, "input": [_text(text)]}
         if model:
             turn_params["model"] = model
