@@ -133,6 +133,29 @@ class DeliverNoWaitTest(unittest.TestCase):
             jsonl="/tmp/sn-none.jsonl", name="t", mode_class="bypass"))
         return relay
 
+    def test_steer_while_first_message_waits_for_reply(self):
+        relay = relay_mod.Relay(SimpleNamespace(), courier=mock.Mock())
+        waiting = threading.Event()
+        release = threading.Event()
+        def wait_reply(*args):
+            waiting.set()
+            release.wait(4)
+            return 'done'
+
+        relay._wait_reply = wait_reply
+        relay._deliver_locked = mock.Mock(side_effect=[('path', 1), ActionResult(True, 'ok', SID_A, delivered=True)])
+        worker = threading.Thread(target=relay.send, args=(SID_A, '原任务'))
+        worker.start()
+        try:
+            self.assertTrue(waiting.wait(2))
+            with mock.patch.object(relay_mod, 'DELIVER_LOCK_WAIT_SEC', 0.1):
+                self.assertTrue(relay.deliver(SID_A, '补充').ok)
+                self.assertFalse(relay.send(SID_A, '普通并发').ok)
+                self.assertTrue(worker.is_alive())
+        finally:
+            release.set()
+            worker.join(2)
+
     def test_delivered_without_waiting_for_reply(self):
         relay = self.make()
         seen = {}
@@ -166,6 +189,44 @@ class DeliverNoWaitTest(unittest.TestCase):
         lock.release()
         th.join(5)
         self.assertTrue(box[0].ok)
+
+    def plain(self):
+        """不覆写 `_send_locked` 的真 Relay，mock 才有意义。"""
+        return relay_mod.Relay(SimpleNamespace(), courier=mock.Mock())
+
+    def test_read_failure_after_landing_is_uncertain_not_undelivered(self):
+        """话已经落地了才读坏 ⇒ 只能说「未确认」，不能当没送到（重发 = 让它做两次）。"""
+        relay = self.plain()
+        relay._deliver_locked = mock.Mock(return_value=('/tmp/sn-none.jsonl', 1))
+        relay._wait_reply = mock.Mock(side_effect=OSError('stream closed'))
+        got = relay.send(SID_A, '原任务')
+        self.assertFalse(got.ok)
+        self.assertTrue(got.uncertain)
+        self.assertFalse(got.delivered)
+        self.assertEqual(got.text, relay_mod.TEXT_NO_CONFIRM)
+
+    def test_error_after_handing_to_courier_is_uncertain_not_undelivered(self):
+        """外层兜底同理：已经交给信使才出的错，不能劝人重发。"""
+        relay = self.plain()
+
+        def handed_then_boom(sid, text, timeout, delivery_timeout):
+            relay._remember(sid, text, delivered=False, replied=False, handed=True)
+            raise RuntimeError('boom')
+
+        relay._send_locked = handed_then_boom
+        got = relay.send(SID_A, '原任务')
+        self.assertFalse(got.ok)
+        self.assertTrue(got.uncertain)
+        self.assertEqual(got.text, relay_mod.TEXT_NO_CONFIRM)
+
+    def test_error_before_handing_still_says_not_delivered(self):
+        """还没交给信使就出错 ⇒ 照旧说没发进去（这时重发是安全的）。"""
+        relay = self.plain()
+        relay._send_locked = mock.Mock(side_effect=RuntimeError('boom'))
+        got = relay.send(SID_A, '原任务')
+        self.assertFalse(got.ok)
+        self.assertFalse(got.uncertain)
+        self.assertNotEqual(got.text, relay_mod.TEXT_NO_CONFIRM)
 
     def test_lock_wait_gives_up_eventually(self):
         relay = self.make()

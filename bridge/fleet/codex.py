@@ -29,10 +29,8 @@
 | 对方正在跑一轮 | 等它那一轮跑完，再当**自己一轮**跑（不是插话） | 排进去 +8.1s，开跑 +12.5s |
 | 一口气两条 | 按 `queue_order` 两轮都跑了 | 一起 6.9 秒排干 |
 
-所以 `relay()` 分两条路：**别人（App / 终端）占着** ⇒ `codex queue`；**没人占着** ⇒ 还是
-`exec resume`（能同步拿回复，不用等那 10 秒轮询）。取走是**约 10 秒一次的轮询，不是事件**
-⇒ Codex 这条路的现实下限是「10 秒 + 它自己跑一轮」，比 Claude 那条（约 5 秒）慢，
-所以超时别设得比 30 秒还短。
+当前 `relay()` 先区分持有者：已被外部持有则先查共享服务的活动轮次，明确未插入时才尝试
+`codex queue`；无人持有才允许续接。上表是队列历史实测，不是 Steering 延迟。
 
 **入队成功 ≠ 已送达**：`codex queue` 0.09~0.31 秒就退 0，那只代表行写进了
 `queue_1.sqlite`。真送达的判据是**目标自己的 rollout 里出现我们这句的 user 回显**，
@@ -150,7 +148,9 @@ WHY_NOT_STOP_APP = "它开在 Codex App 里，只能在 App 里停。"
 WHY_NOT_STOP_TERMINAL = "它开在终端里，只能在终端里停；从外面停会直接关掉整个会话。"
 WHY_NOT_STOP_IDLE = "它现在没有在跑从手机上发的任务，没有可停的。"
 STOPPED_BY_OWNER = "这一轮已按你的要求停下。会话还在，直接说下一句就能接着聊。"
-STEER_OK = "↪️ 已插进正在跑的这一轮，它做完手上这一步就会看到。"
+STEER_OK = "↪️ 已插进正在跑的这一轮。Codex 已接收，当前工具继续运行。"
+STEER_UNKNOWN = '未确认 Codex 是否收到这句。为避免重复执行，没有再次排队，请先查看会话。'
+QUEUED = '当前轮无法插入，Codex 已确认排在它后面。需要立即改向时，请在持有会话的客户端操作。'
 WHY_STEER_NOT_RUNNING = "这一轮已经结束或不是从飞书起的，插不进去。"
 
 # relay 的拒绝话术（每条都要有「能做到的替代」）
@@ -980,7 +980,8 @@ class CodexAdapter(Adapter):
         return extra, sandbox, bypass
 
     def _send_appserver(self, tid: str, text: str, timeout: float, mode: Optional[str], spawned: list,
-                        model: str = "", effort: str = "", approval_dir: str = "", cwd: str = "") -> ActionResult:
+                        model: str = "", effort: str = "", approval_dir: str = "", cwd: str = "",
+                        on_ready: Optional[Callable] = None) -> ActionResult:
         from . import codex_appserver as cas
 
         if model and not safe_model_name(model):
@@ -998,8 +999,14 @@ class CodexAdapter(Adapter):
         self.jobs.register_spawned(proc.pid, self.tool, tid)
 
         def on_live(live) -> None:
+            nonlocal tid
+            if not tid:
+                tid = live.thread_id
+                self.jobs.register_spawned(proc.pid, self.tool, tid)
             with self._live_guard:
                 self._live[tid] = live
+            if on_ready:
+                on_ready(tid)
 
         try:
             out = cas.run_turn(proc, tid, text, cwd=cwd, sandbox=sandbox, bypass_hook_trust=bypass,
@@ -1042,18 +1049,27 @@ class CodexAdapter(Adapter):
             return ActionResult(False, "要发的内容是空的。", tid)
         with self._live_guard:
             live = self._live.get(tid)
-        if live is not None and live.steer(text):
-            logger.info("中途插话 写入 Codex 会话=%s 字数=%d 第%d条", tid[:8], len(text), live.steered)
-            return ActionResult(True, STEER_OK, tid, delivered=True)
+        if live is not None:
+            from .codex_appserver import Unconfirmed
+
+            try:
+                if live.steer(text):
+                    logger.info("中途插话 写入 Codex 会话=%s 字数=%d 第%d条", tid[:8], len(text), live.steered)
+                    return ActionResult(True, STEER_OK, tid, delivered=True)
+            except Unconfirmed:
+                return ActionResult(False, STEER_UNKNOWN, tid, uncertain=True)
+            return ActionResult(False, WHY_STEER_NOT_RUNNING, tid)
         # 别人占着这一轮（App / 终端），走官方守护进程插进去。只有这一轮跑在守护进程里才插得进
         # （App 要开守护进程模式，见 scripts/codex_daemon_mode.sh）；不在 ⇒ 安静退回排队。
         # 守护进程不在跑时不替 App 拉：App 只在启动时认守护进程，现在拉起来也接不住这一轮。
-        if self._owner_of(tid) != "none":
+        if self._owner_of(tid) in ('app', 'terminal'):
             from . import appsteer
 
             got = appsteer.steer(tid, text, codex_home=self.home, allow_start=False)
             if got.ok:
                 return ActionResult(True, STEER_OK, tid, delivered=True)
+            if got.uncertain:
+                return ActionResult(False, STEER_UNKNOWN, tid, uncertain=True)
             if got.why:
                 logger.info("中途插话 没插进 会话=%s 原因=%s", tid[:8], got.why[:100])
         return ActionResult(False, WHY_STEER_NOT_RUNNING, tid)
@@ -1070,7 +1086,8 @@ class CodexAdapter(Adapter):
 
     def start(self, cwd: str, text: str, timeout: float = 600, mode: Optional[str] = "trusted",
               model: str = "", on_pid: Optional[Callable[[int], None]] = None,
-              effort: str = "", approval_dir: str = "", fork_from: str = "") -> ActionResult:
+              effort: str = "", approval_dir: str = "", fork_from: str = "",
+              on_ready: Optional[Callable] = None) -> ActionResult:
         """`fork_from`：复制这个会话的上下文再开（`codex exec fork <id>`）。在 `cwd` 新开一个 Codex 会话：`codex exec --json --skip-git-repo-check -c sandbox_mode=… -- <text>`。
 
         手机入口和终端入口共用当前权限档位；默认 trusted，对应工作区内可写。
@@ -1081,6 +1098,9 @@ class CodexAdapter(Adapter):
             return ActionResult(False, "要发的话是空的。", "")
         if not cwd or not os.path.isdir(cwd):
             return ActionResult(False, "这个项目目录不在了，换一个再开。", "")
+        if on_ready and not fork_from and not on_pid and callable(getattr(self.runner, 'popen', None)):
+            return self._send_appserver('', text, timeout, mode, [], model=model, effort=effort,
+                                        approval_dir=approval_dir, cwd=cwd, on_ready=on_ready)
         codex = self._codex()
         env = self._env(codex)
         if fork_from and not is_thread_id(fork_from):
@@ -1197,7 +1217,7 @@ class CodexAdapter(Adapter):
         return marks
 
     def _new_records(self, tid: str, marks: dict) -> list:
-        """自 `marks` 以来新写进去的记录（含新开的分段），按时间顺序（旧分段在前）。"""
+        """增量读取完整行并推进每段的游标，单次读取有上限。"""
         out: list = []
 
         def mtime(path: str) -> float:
@@ -1226,6 +1246,13 @@ class CodexAdapter(Adapter):
                     data = fh.read(min(size - seek, RELAY_TAIL_BYTES * 8))
             except OSError:
                 continue
+            end = data.rfind(b'\n') + 1
+            if end <= start - seek:
+                if len(data) >= RELAY_TAIL_BYTES * 8:
+                    marks[path] = seek + len(data)
+                continue
+            marks[path] = seek + end
+            data = data[:end]
             if start > 0:
                 at_boundary = data[:1] == b"\n"
                 data = data[1:]
@@ -1240,10 +1267,10 @@ class CodexAdapter(Adapter):
     def relay(self, id: str, text: str, timeout: float = RELAY_TIMEOUT_SEC,
               mode: Optional[str] = None, poll: float = RELAY_POLL_SEC,
               min_timeout: float = RELAY_MIN_TIMEOUT_SEC, model: str = "", effort: str = "",
-              approval_dir: str = "") -> ActionResult:
+              approval_dir: str = "", on_delivery: Optional[Callable] = None) -> ActionResult:
         """把一句话送进一个**活着的** Codex 会话，并把回复取回来。
 
-        - 别人（App / 终端）占着它 ⇒ `codex queue`，然后盯目标自己的 rollout 等回复。
+        - App / 终端持有 ⇒ 先试同轮插话，明确未提交才排队；从目标 rollout 取结果。
         - 没人占着 ⇒ 还是 `exec resume`（同步拿回复，不用等那约 10 秒的轮询）。
         - **幂等**：超时绝不自动重发（对方可能已经在做了），只如实说「排进去了、还没回」。
 
@@ -1263,7 +1290,7 @@ class CodexAdapter(Adapter):
         try:
             spawned: list = []
             res = self._relay_locked(tid, text, timeout, mode, spawned, poll, min_timeout,
-                                     model=model, effort=effort, approval_dir=approval_dir)
+                                     model=model, effort=effort, approval_dir=approval_dir, on_delivery=on_delivery)
             if spawned and not res.delivered:
                 res = ActionResult(res.ok, res.text, res.session_id, delivered=True)
             return res
@@ -1276,7 +1303,7 @@ class CodexAdapter(Adapter):
     def _relay_locked(self, tid: str, text: str, timeout: float, mode: Optional[str],
                       spawned: list, poll: float,
                       min_timeout: float = RELAY_MIN_TIMEOUT_SEC, model: str = "",
-                      effort: str = "", approval_dir: str = "") -> ActionResult:
+                      effort: str = "", approval_dir: str = "", on_delivery: Optional[Callable] = None) -> ActionResult:
         self.last_error = ""
         row = self._row(tid)
         if row is None:
@@ -1291,10 +1318,26 @@ class CodexAdapter(Adapter):
             # 没人占着 ⇒ 直接 exec resume，同步拿回复（比排队等轮询快）
             return self._send_locked(tid, text, timeout, mode, spawned, model=model, effort=effort,
                                      approval_dir=approval_dir)
-        return self._queue_locked(tid, text, row, owner, timeout, poll, min_timeout)
+        if owner not in ('app', 'terminal'):
+            return ActionResult(False, WHY_NOT_SEND_UNKNOWN, tid)
+        from . import appsteer
+
+        marks = self._tail_marks(self._segments(tid, row))
+        outcome = appsteer.steer(tid, text, codex_home=self.home, allow_start=False)
+        if outcome.uncertain:
+            return ActionResult(False, STEER_UNKNOWN, tid, uncertain=True)
+        if outcome.ok:
+            if on_delivery:
+                on_delivery(STEER_OK)
+            return self._await_reply(tid, text, marks, timeout, poll, min_timeout, owner=owner,
+                                     turn_id=outcome.turn_id)
+        logger.info('外部首次插话未提交 会话=%s 原因=%s', tid[:8], outcome.why[:80])
+        return self._queue_locked(tid, text, row, owner, timeout, poll, min_timeout,
+                                  on_delivery=on_delivery if state[2] != 'idle' else None)
 
     def relay_queued(self, id: str, text: str, timeout: float = RELAY_TIMEOUT_SEC,
-                     poll: float = RELAY_POLL_SEC, min_timeout: float = RELAY_MIN_TIMEOUT_SEC) -> ActionResult:
+                     poll: float = RELAY_POLL_SEC, min_timeout: float = RELAY_MIN_TIMEOUT_SEC,
+                     on_delivery: Optional[Callable] = None) -> ActionResult:
         """上一句还在等回复时，再来一句：Codex App / 终端开着它 ⇒ 排进它的队列，等这一句自己的回复。
 
         11-20 实测：App 正跑着一轮时 `codex queue` 排进去的那句，要等这一轮做完才被取走，
@@ -1318,12 +1361,12 @@ class CodexAdapter(Adapter):
             owner = state[0] if state else "none"
             if owner not in ("app", "terminal"):
                 return ActionResult(False, "", tid)
-            return self._queue_locked(tid, text, row, owner, timeout, poll, min_timeout)
+            return self._queue_locked(tid, text, row, owner, timeout, poll, min_timeout, on_delivery=on_delivery)
         except Exception as exc:
             return ActionResult(False, friendly_error(exc, log_as=f"codex 排队失败 tid={tid}"), tid)
 
     def _queue_locked(self, tid: str, text: str, row: dict, owner: str, timeout: float,
-                      poll: float, min_timeout: float) -> ActionResult:
+                      poll: float, min_timeout: float, on_delivery: Optional[Callable] = None) -> ActionResult:
         segs = self._segments(tid, row)
         if not segs:
             # 实测：没有 rollout 的线程 `codex queue` 直接报 -32603，先说清楚别白跑
@@ -1347,7 +1390,7 @@ class CodexAdapter(Adapter):
             # SubprocessRunner 的 error 自己就以「没能启动 …」开头 ⇒ 别再套一层
             return ActionResult(False, res.error if res.error.startswith("没能启动") else "没能启动 Codex：" + res.error, tid)
         if res.timed_out:
-            return ActionResult(False, "把这句排进 Codex 队列时卡住了，没排上。", tid)
+            return ActionResult(False, STEER_UNKNOWN, tid, uncertain=True)
         blob = (res.stderr or "") + "\n" + (res.stdout or "")
         if res.returncode != 0:
             if "no rollout found" in blob:
@@ -1355,33 +1398,30 @@ class CodexAdapter(Adapter):
             detail = short_title(blob.strip().splitlines()[-1] if blob.strip() else "", 120)
             return ActionResult(False, "没排进去" + (f"：{detail}" if detail else "。"), tid)
         # 行写进去了 ⇒ 从这里开始，一律 delivered=True：绝不说「没发进去」（用户会重发）
+        if on_delivery:
+            on_delivery(QUEUED)
         return self._await_reply(tid, text, marks, timeout, poll, min_timeout, owner=owner)
 
     def _await_reply(self, tid: str, text: str, marks: dict, timeout: float,
                      poll: float, min_timeout: float = RELAY_MIN_TIMEOUT_SEC,
-                     owner: str = "") -> ActionResult:
+                     owner: str = "", turn_id: str = "") -> ActionResult:
         """盯目标自己的 rollout：先等我们这句的 user 回显（真送达），再等它后面的回复。"""
         limit = max(float(min_timeout or 0.0), float(timeout or RELAY_TIMEOUT_SEC))
         step = max(0.05, float(poll or RELAY_POLL_SEC))
         deadline = time.monotonic() + limit
-        echoed = False
-        reply = ""
+        tracker = RelayReply(text, turn_id)
         while True:
-            # 🔴 每轮都从 marks 整段重算，不留上一轮的 echoed / reply：目标可能先把**它自己
-            # 上一轮**写完（assistant + task_complete）才来取我们这句。状态跨轮累积的话，
-            # 上一轮的回复会被当成这句的回答返回给用户。
-            echoed, reply, done = scan_relay_records(self._new_records(tid, marks), text)
+            records = self._new_records(tid, marks)
+            echoed, reply, done = tracker.consume(records)
             if done == "aborted":
                 return ActionResult(False, RELAY_ABORTED, tid, delivered=True)
-            if done == "complete" and reply:
-                return ActionResult(True, reply, tid, delivered=True)
+            if done == 'complete':
+                return ActionResult(bool(reply), reply or RELAY_DELIVERED_NO_TEXT, tid, delivered=True)
             if time.monotonic() >= deadline:
                 break
             time.sleep(min(step, max(0.0, deadline - time.monotonic())))
-        if reply:  # 看到回复了但没等到它说完：把看到的给出去，并说实话
-            return ActionResult(True, reply, tid, delivered=True)
         if echoed:
-            return ActionResult(False, RELAY_DELIVERED_NO_TEXT, tid, delivered=True)
+            return ActionResult(False, '已收到这句，但还没看到对应轮次的最终回复。请勿重复发送。', tid, delivered=True)
         pending = self.pending_queued(tid)
         if pending:
             if owner in ("app", "terminal"):
@@ -1451,34 +1491,47 @@ def thread_id_from_lock(path: str) -> str:
     return tid.lower() if is_thread_id(tid) else ""
 
 
-def scan_relay_records(records: list, sent: str) -> tuple:
-    """rollout 新增记录 → (我们这句回显到了吗, 它之后的回复, ""|"complete"|"aborted")。
+class RelayReply:
+    """插话以回执轮次为准，队列以该句回显绑定轮次。只接受该轮最终结果。"""
 
-    判据顺序是实测给的：**先等 user 回显**（这才是「真送达」），回显之前出现的 assistant /
-    `task_complete` 都属于目标**上一轮**，一概不算我们的答案。
-    """
-    wanted = " ".join(str(sent or "").split())
-    echoed = False
-    reply = ""
-    done = ""
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        msg = _message_of(rec)
-        if not echoed:
-            if msg is not None and msg.role == "user" and wanted and wanted in " ".join(msg.text.split()):
-                echoed = True
-            continue
-        if msg is not None and msg.role == "assistant":
-            reply = msg.text
-            continue
-        if rec.get("type") == "event_msg":
-            kind = (rec.get("payload") or {}).get("type")
-            if kind == "turn_aborted":
-                return echoed, reply, "aborted"
-            if kind == "task_complete":
-                done = "complete"
-    return echoed, reply, done
+    def __init__(self, sent: str, turn_id: str = ''):
+        self.sent = sent.strip()
+        self.turn_id = turn_id
+        self.active = turn_id
+        self.echoed = bool(turn_id)
+        self.final = ''
+
+    def consume(self, records: list) -> tuple:
+        for record in records:
+            payload = record.get('payload') or {}
+            if record.get('type') == 'event_msg':
+                kind = payload.get('type')
+                current = payload.get('turn_id') or ''
+                if kind == 'task_started':
+                    self.active = current
+                    continue
+                if not self.echoed or self.turn_id and current != self.turn_id:
+                    continue
+                if kind == 'turn_aborted':
+                    return True, '', 'aborted'
+                if kind == 'task_complete':
+                    final = str(payload.get('last_agent_message') or self.final).strip()
+                    return True, final, 'complete'
+                continue
+            message = _message_of(record)
+            if not message:
+                continue
+            if not self.echoed and message.role == 'user' and self.sent and message.text == self.sent:
+                self.echoed = True
+                self.turn_id = self.active
+            if (self.echoed and self.active == self.turn_id and message.role == 'assistant'
+                    and payload.get('phase') != 'commentary'):
+                self.final = message.text
+        return self.echoed, '', ''
+
+
+def scan_relay_records(records: list, sent: str) -> tuple:
+    return RelayReply(sent).consume(records)
 
 
 def parse_exec_output(stdout: str) -> tuple:

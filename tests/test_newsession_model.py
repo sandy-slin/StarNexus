@@ -352,3 +352,71 @@ class SessionNamesPersistTest(unittest.TestCase):
         with open(path, "w") as fh:
             fh.write("{not json")
         self.assertEqual(SessionNames(path).names(), {})
+
+
+class NewSessionOpeningWindowTest(unittest.TestCase):
+    """新建会话从第一句到建群登记完成这一段：标记要守住，登记完必须撤掉（不然之后每句话都被拦）。"""
+
+    def run_start(self, group_bound, ok=True):
+        bridge = make_bridge()
+        bridge._fleet_inflight = {}
+        bridge._paused = {}
+        bridge.reviewer = None
+        bridge.replier = SimpleNamespace(send=lambda chat_id, text: bridge.sent.append(text) or True)
+        bridge._say = lambda chat_id, text: bridge.sent.append(text) or True
+        bridge._grant_by_open_click = lambda *a: None
+        bridge._sync_talk_marker = lambda scope: None
+        bridge._send_buttons = lambda *a: None
+        bridge._talk_buttons = lambda *a: []
+        seen = {}
+
+        def start(tool, cwd, text, **kwargs):
+            seen['on_ready'] = kwargs.get('on_ready')
+            if kwargs.get('on_ready'):
+                kwargs['on_ready']('s-new')
+            return SimpleNamespace(ok=ok, session_id="s-new" if ok else "", text="好的")
+
+        target = SimpleNamespace(label="Codex · repo", tool="codex", id="s-new")
+        bridge.fleet = SimpleNamespace(start=start, set_pending=lambda scope, tool, sid: target)
+        bridge._open_session_group = mock.AsyncMock(return_value=group_bound)
+        bridge._send_reply_maybe_doc = mock.AsyncMock()
+        bridge._newsession_state().arm("dm:x", "codex", "/tmp", "")
+        with mock.patch.object(app_mod, "_FleetWaitCard", FakeWaitCard):
+            handled = asyncio.run(bridge._maybe_start_new_session("dm:x", "oc", "你好"))
+        return bridge, handled, seen
+
+    def test_marker_cleared_and_timed_after_group_is_bound(self):
+        bound = SimpleNamespace(scope="group:oc_g", chat_id="oc_g")
+        bridge, handled, seen = self.run_start(bound)
+        self.assertTrue(handled)
+        self.assertNotIn("dm:x", getattr(bridge, "_opening_sessions", {}))
+        self.assertEqual(bridge._fleet_started_at, {})
+        self.assertIsNotNone(seen['on_ready'])
+
+    def test_marker_cleared_when_session_failed_to_open(self):
+        bridge, handled, _ = self.run_start(None, ok=False)
+        self.assertTrue(handled)
+        self.assertNotIn("dm:x", getattr(bridge, "_opening_sessions", {}))
+        self.assertEqual(bridge._fleet_started_at, {})
+
+    def test_marker_cleared_when_group_creation_raises(self):
+        bridge = make_bridge()
+        bridge._fleet_inflight = {}
+        bridge._paused = {}
+        bridge.reviewer = None
+        bridge.replier = SimpleNamespace(send=lambda chat_id, text: bridge.sent.append(text) or True)
+        bridge._say = lambda chat_id, text: bridge.sent.append(text) or True
+        bridge._grant_by_open_click = lambda *a: None
+        bridge._sync_talk_marker = lambda scope: None
+        bridge._send_buttons = lambda *a: None
+        bridge._talk_buttons = lambda *a: []
+        bridge.fleet = SimpleNamespace(
+            start=lambda *a, **k: SimpleNamespace(ok=True, session_id="s-new", text="好的"),
+            set_pending=lambda scope, tool, sid: SimpleNamespace(label="x", tool="codex", id="s-new"))
+        bridge._open_session_group = mock.AsyncMock(side_effect=RuntimeError("建群失败"))
+        bridge._newsession_state().arm("dm:x", "codex", "/tmp", "")
+        with mock.patch.object(app_mod, "_FleetWaitCard", FakeWaitCard):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(bridge._maybe_start_new_session("dm:x", "oc", "你好"))
+        self.assertNotIn("dm:x", getattr(bridge, "_opening_sessions", {}))
+        self.assertEqual(bridge._fleet_started_at, {})

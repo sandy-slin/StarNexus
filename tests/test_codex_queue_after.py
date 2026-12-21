@@ -82,10 +82,23 @@ class TryQueueAfterTest(unittest.TestCase):
 
     def test_queued_and_reply_posted(self):
         bridge = make_bridge(ActionResult(True, "回复B", TID, delivered=True))
+        def queue(*args, on_delivery, **kwargs):
+            self.assertEqual(bridge.said, [])
+            on_delivery('已排在它后面')
+            return ActionResult(True, '回复B', TID, delivered=True)
+
+        bridge.fleet.relay_queued.side_effect = queue
         self.assertEqual(self.run_it(bridge), [True])
         self.assertIn("排在它后面", bridge.said[0])
         self.assertNotIn("上一条还在发", "".join(bridge.said))
         self.assertEqual(bridge.replies, ["回复B"])
+
+    def test_queue_rejected_has_no_false_ack(self):
+        bridge = make_bridge(ActionResult(False, '', TID))
+        self.run_it(bridge)
+        self.assertEqual(len(bridge.said), 1)
+        self.assertIn('没有排队', bridge.said[0])
+        self.assertFalse(bridge.replies)
 
     def test_any_owner_is_queued(self):
         """owner 不再限制：桥自己起的那一轮结束后也排得上（11-20 现场就是这一种）。"""

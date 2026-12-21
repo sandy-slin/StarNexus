@@ -1,11 +1,48 @@
 # 中途插话（steering）：调研结论与实现方案
 
-> 状态：**1.9.0 已实现 Claude（会话群、私聊、新建会话第一轮）、opencode（接着聊）和 Codex（接着聊）的中途插话**。验收用例 FC-38~FC-43 见 [`full-control.md`](full-control.md) §8。
+> 状态：**2.1.0 已实现 Claude（会话群、私聊、新建会话第一轮）、opencode（新建 / 接着聊）和 Codex（新建 / 接着聊、App 或终端占着的会话走共享服务）的中途插话**。验收用例 FC-38~FC-43 见 [`full-control.md`](full-control.md) §8。
 >
 > 1.7.0 范围：会话群 / 对话模式里，**桥自己起的** Claude 那一轮（`ClaudeAdapter._run_streaming`，stream-json 输入开着）。
 > 1.8.0 补上：私聊里桥自己跑的 Claude（`ClaudeRunner`）、Claude 新建会话的第一轮、opencode 接着聊的那一轮。
 > 1.9.0 补上：Codex 接着聊的那一轮（发送通道从一次性 `codex exec resume` 换成按轮的 `codex app-server`）。
-> 不在范围：终端 / App 里开着的会话、Cursor；新建会话的第一轮还插不进（Claude 除外）：Codex 和 opencode 的第一轮仍是独立的一次性进程，等这一轮回完再处理。
+> 2.1.0 补上：Codex / opencode 新建会话的第一轮；**回执分档**（见下表），不再把「排队」或「传输成功」说成「已经改向」。
+
+> 🔴 **不在范围**：Cursor（桥只能单向发送）；桌面 App 私有 `codex app-server` 占着会话时的跨端插话（见 §8）。
+
+## 0. 当前行为矩阵（2.1.0，先看这张表）
+
+| 入口 | 桥自己起的那一轮 | 电脑终端 / App 里开着的会话 | 回执口径 |
+|---|---|---|---|
+| Claude 会话群 | 写进它 stdin，同一轮读 | 走会话间信使，进它的输入队列（**不打断当前工具调用**） | 桥自己起的那一轮：「↪️ 已插进正在跑的这一轮的输入流，尚未确认 Claude 已改向。」（写进 stdin 即回）；终端 / 信使那条：「Claude 终端已收到，尚未确认是否在当前轮处理。」 |
+| Claude 私聊（桥自己跑的） | 写进它 stdin，同一轮读 | 不适用 | 同上 |
+| Claude / Codex / opencode **新建会话的第一轮** | 同上（会话号先定好、先登记） | 不适用 | 同上 |
+| Codex 接着聊 | `turn/steer`（同一 turnId） | App / 终端占着 ⇒ 走共享守护进程 `turn/steer`；共享服务没加载这个会话 ⇒ 排队 | 「↪️ 已插进正在跑的这一轮。Codex 已接收，当前工具继续运行。」/ 排队时明说「排在它后面」 |
+| opencode 接着聊 | 常驻服务 `delivery: steer` | 终端里的会话连不上 ⇒ 排队 | 「↪️ 已插进正在跑的这一轮。OpenCode 已接收，执行结果以最终回复为准。」 |
+| Cursor | 不支持 | 不支持 | 明说「插不进」，不假装 |
+
+**回执分档（群里原话）**：
+
+| 档 | 什么时候 | 群里说什么 |
+|---|---|---|
+| 已送进输入通道 | Claude 回显 / 信使落地（**还没确认它在当前轮读到**） | 「Claude 终端已收到，尚未确认是否在当前轮处理。」 |
+| 已插进本轮 | Codex 回同一 turnId / opencode 回 delivery=steer | 「↪️ 已插进正在跑的这一轮…」 |
+| 原生排队 | 工具明确回了 queue | 「当前轮无法插入，Codex 已确认排在它后面…」 |
+| 未确认 | 请求可能已写入、但回执丢了 | 「未确认…送达，未自动重发。**请勿重复发送**」 |
+| 插不进 | 工具明确拒绝（这一轮已结束 / 不支持 / 共享服务没这个会话） | 「这一轮已经结束或不是从飞书起的，插不进去。」 |
+| 最终完成 | 这一轮跑完 | 正常贴回复（只贴一次） |
+
+🔴 **未确认是终态**：不重发、不排队、不改走第二条通道。已经交给信使 / 工具但回执丢了，只能让用户去看一眼会话。
+
+## 0.1 怎么验证（2.1.0）
+
+1. 单测：`~/.carher-feishu-agent/venv/bin/python -m unittest discover -s tests -t .`（791 条，含 `tests/test_steering_coordination.py`）。
+2. 真机回归（用林森身份给 **Her remote · Pro** 发命令，读回群消息判定）：
+   ```
+   SN_DM_CHAT=<私聊 chat_id> python3 -u tests/live/live_regression.py steer_claude steer_dm steer_first_turn steer_opencode steer_codex
+   ```
+   用例会自己建群、断言「插进同一轮、原任务没做完、只回一次」，结束后解散本轮建的群。
+3. 探针（Codex 升级后必跑）：`python3 docs/research/steering-probes/codex_daemon_probe.py`，打印 PASS 才算共享服务可用。
+4. 客户端画面（按钮、进度卡、群里那句「已插进」）按 [`../computer-use.md`](../computer-use.md) 在 MacBook Pro2 上复核；服务端回执不等于客户端验收通过。
 
 ## 1. 要解决的问题
 
@@ -31,7 +68,7 @@
 - **Codex** 的 `expectedTurnId` 必须是当前在跑的那一轮，不匹配直接报错。这正好防止“上一轮已经结束、插话落成新一轮”的误判，失败时退回排队即可。
 - **Claude** 插话不会另起一轮，模型在当前工具调用结束后读到新消息。进程要一直开着，stdin 关掉才退出。
 - **opencode** 的 `prompt` 本身就是“持久入队 + 调度”，`delivery` 决定插进当前这一轮还是排到下一轮；`inbox` 接口能看还没送达的条目，也能撤回。
-- **终端 / App 里开着的会话**不归桥管，插不进去（和 `/stop` 停不了是同一个原因），维持现状：排队或提示到电脑上操作。
+- **终端 / App 里开着的会话**：Claude 走会话间信使（能进它的输入队列，但不打断当前工具调用）；Codex 走官方共享守护进程（见 §8）。都不通时排队或提示到电脑上操作。
 
 ## 3. 交互定义
 
@@ -39,7 +76,7 @@
 - **退回排队**：工具不支持、会话在终端里开着、或插话失败（这一轮恰好刚结束）⇒ 照旧排队，并说清楚「这一轮结束后再处理」。
 - **不再回“等它回来再说”**：会话群里同一个会话在跑时，第二句不再拒收，按上面两条处理。发给**别的**会话的那条还在跑时仍然拒收（一个私聊同一时间只跟一个会话说话）。
 - **`/stop` 不变**：停整轮。Codex 用 `turn/interrupt`，opencode 用 `interrupt`，Claude 关 stdin 并停进程。
-- **状态卡**：插话后在同一张进展卡上加一行「插话 1 条：……（前 20 字）」，不另刷消息。
+- **状态卡**：不另刷消息，也不在进展卡上加「插话 N 条」那一行 —— 每句插话各回一条分档回执（§0），进展卡照旧只写这一轮在做什么。
 - **结果**：插话和原任务属于同一轮，最后只贴一次回复。
 - **斜杠命令和卡片按钮不当插话**：`/stop`、`/h` 等照旧在拿锁之前处理。
 
@@ -74,7 +111,7 @@
 
 ### 4.5 分步交付
 
-1. `1.7.0`：能力声明 + 桥的分支逻辑 + **Claude** 插话（改动面最小，覆盖默认工具）+ 状态卡“插话 N 条”。
+1. `1.7.0`：能力声明 + 桥的分支逻辑 + **Claude** 插话（改动面最小，覆盖默认工具）。
 2. `1.8.0`：**opencode** 固定私有服务 + `delivery: steer`。
 3. `1.9.0`：**Codex** 发送通道换成 app-server，`turn/steer` / `turn/interrupt`，审批对接。
 
@@ -98,7 +135,7 @@
 
 ## 7. 1.8.0 实现记录
 
-- **私聊里桥自己跑的 Claude**：`bridge/runner.py` 的 `ClaudeRunner.run_turn` 带上 `steer_key`（私聊 scope）后改用 stream-json 进程，和 `_run_streaming` 同一套规则：第一句写 stdin，回显数 ≥ 写入数且收到 `result` 才关 stdin，多个 `result` 合并；`try/finally` 保证结束必关 stdin、撤销登记。`_run_locally` 在锁被占时先 `_try_steer_local`，插进就回「↪️ 已插进正在跑的这一轮」，插不进照旧排队。
+- **私聊里桥自己跑的 Claude**：`bridge/runner.py` 的 `ClaudeRunner.run_turn` 带上 `steer_key`（私聊 scope）后改用 stream-json 进程，和 `_run_streaming` 同一套规则：第一句写 stdin，回显数 ≥ 写入数且收到 `result` 才关 stdin，多个 `result` 合并；`try/finally` 保证结束必关 stdin、撤销登记。`_run_locally` 在锁被占时先 `_try_steer_local`，插进就回「↪️ 已插进正在跑的这一轮的输入流，尚未确认 Claude 已改向。」，插不进照旧排队。
 - **新建会话第一轮（Claude）**：桥先生成 uuid 写进 `_fleet_inflight`，作为 `session_id` 传给 `control.start` → `claude --session-id`，第一轮一开始就有真实会话号，后面的话可以插进去。第一轮正好收尾时回「新会话第一轮正好在收尾，这句没插进去。等它回来再说一次。」
 - **opencode**：接着聊时先 `opencode service status` 判断本机常驻服务在不在；在的话不加 `--standalone`，这一轮跑在常驻服务里。插话先查 `GET /api/session/active` 确认这个会话在跑，再 `POST /api/session/{id}/prompt {delivery: "steer"}`，响应里 `delivery` 是 `steer` 才算插进。常驻服务按会话自己的目录干活（实测写对目录）。
 - **opencode 停下**：走常驻服务时 `/stop` 先调 `/interrupt`。实测只杀掉 `opencode run` 客户端，服务里那一轮还会继续跑。
@@ -220,3 +257,43 @@ App 默认自己起私有的 `codex app-server`（stdio），那一轮跑在它�
 ### 顺带修的：opencode 常驻服务停了插话静默失效
 
 12-01 真机回归 `steer_opencode` 失败：本机 opencode 常驻服务是 `stopped`，接着聊只好走 `--standalone`（私有服务，外面连不上），插话退回排队。`OpencodeAdapter._service_up()` 现在先 `opencode service start` 拉一次，拉起来就走常驻服务；拉不起来记时间，5 分钟内不再试。单测 `OpencodeServiceStartTest`。
+
+## 9. 2.1.0 实现记录：Steering 与多端会话协同（2026-12-21）
+
+这一轮只解决插话和多端协同，不扩展菜单。改动都在 `codex/steering-coordination` 分支上，回归全过后合回 `main`、打标签再部署。
+
+### 9.1 判定与回执
+
+- **Codex 回执以轮次为准**：共享服务 `turn/steer` / 自己的 `turn/steer` 必须回同一个 `turnId`；没回、回别的轮次、超时、连接中断、进程退出 ⇒ 一律 `uncertain`（未确认），**不再把它当「没插进」去排队或重试**。
+- **Claude 信使**：交给信使之后才出错（等落地、读文件、身份查询），以前返回「没送到」⇒ 调用方会退回排队，等于可能发两次。现在交给信使后立刻记 `handed`，之后的任何异常都返回 `uncertain`；等落地超时同样 `uncertain`。
+- **Claude 回执分两句**：桥自己起的 stdin 那条，写进去了就是「↪️ 已插进正在跑的这一轮的输入流，尚未确认 Claude 已改向。」；终端里开着的走信使那条，只能说「Claude 终端已收到，尚未确认是否在当前轮处理。」——它在当前工具调用结束后才会读，信使落地不等于这一轮已经改向。
+- **排队要等工具确认**：`codex queue` 返回 0 不再立刻说「已排在后面」；等 `_queue_locked` 确认行写进去了才回调 `on_delivery` 通知群里，超时或失败明说没排上。Codex 那条原话「当前轮无法插入，Codex 已确认排在它后面…」。
+- **最终回复只认同一轮**：`RelayReply` 按回执 `turn_id` 或该句回显所在的那一轮绑定；只取那一轮的最终 assistant 文本（跳过 `commentary`），只在该轮 `task_complete` 时算完成；`commentary` / 进度 / 旧轮次的完成都不当最终结果。插话 / 排队撞上收尾、或 `task_complete` 没有最终文本 ⇒ 如实说「已收到但没看到最终回复」，不假装成功。
+- **等待卡**：`uncertain` 的收尾写「送达状态待确认，未自动重发」，不写「没发进去」。
+- **进展卡不加「插话 N 条」**：早期方案想在进展卡上加一行插话摘要，代码从未实现；这一轮按回执分档落地后，每句插话各有一条分档回执，进展卡照旧只写这一轮在做什么，不另刷消息也不加行（§3 已同步改口径）。
+
+### 9.2 时序与竞态
+
+- **准备期**：同一聊天上一句还在准备（现查会话、身份复查、确认权限），`_fleet_inflight` 里还没有它。第二句以前会当自己是第一句去发，被工具的发送锁挡回。现在 `_maybe_send_to_fleet` 外面套了一层：最多等上一句 5 秒（`STEER_PREPARE_WAIT_SEC`），等它登记上「在飞」再按插话走。
+- **启动窗口**：第一句刚登记上「在飞」、工具还没登记上「在跑的这一轮」（新起的进程 / 新会话要起会话号），插话会返回「没插进」。现在第一句登记时记下起始时间，`_steer_one` 在这之后 20 秒内、最多重试 8 秒，每 0.3 秒试一次，直到 ok / uncertain / delivered / 该会话已不在飞；**不会在窗口外重试**，早已跑起来的轮次插不进照旧走排队。
+- **新建会话**：会话号先定好、先登记（Claude 用预生成的 UUID；Codex 走 app-server 的 `thread/start` 后把真编号登记回来；opencode 先 `POST /api/session` 并核对返回的项目目录）。从第一句结束到建群、摆上待发目标这一段用 `settling` 标记守住：这时私聊里补的话明说「请到新群里说」，**不会悄悄落进桥自己的 claude**（另一个项目、另一套权限）。
+- **同一会话多入口**：`_try_steer` 按 `(工具, 会话)` 加锁串行，两个聊天 / 两个入口同时改同一个会话不会并发写；等锁时先核对绑定有没有换、待发目标是不是还指向它，绑定被挪走 / 退出了就明说没发。
+
+### 9.3 三家工具的统一行为
+
+- **Codex**：桥自己起的会话走 `codex app-server` 的 `turn/steer`；App 或终端占着的走共享守护进程（`appsteer`：分页查 `thread/loaded/list`、`thread/turns/list` 只取最新一页倒序第一条，确认 `inProgress` 才 `turn/steer`）。共享服务没加载这个会话（桌面私有进程持有写锁）⇒ 明确未提交，才退回 `codex queue`。
+- **opencode**：新建会话也走常驻服务（先 `POST /api/session`，核对 `location.directory` 与项目一致才发任务），所以第一轮就能插话；`GET /api/session/active` 的轮询从 `on_spawn` 回调挪到后台线程，不阻塞进程登记和「停下」。`delivery: queue` ⇒ 如实说已排队；回执缺失 / 其他 ⇒ `uncertain`。
+- **Claude**：不变——桥自己起的写 stdin；终端里开着的走信使 `deliver`。
+
+### 9.4 已知限制（🔴 需要林森知道）
+
+- <span style="color:red">**桌面 Codex App 私有 app-server 占着会话时，跨端插不进去**。共享守护进程的 `thread/loaded/list` 里没有这个会话（桌面私有进程持写锁）；桥只能明确退回排队，不会强杀、夺锁或访问已废弃的 ipc。共享服务能插话的前提是：原客户端正常结束并释放写锁，由共享守护进程续接同一会话（探针 PASS 的就是这条）。</span>
+- <span style="color:red">**OpenCode 带工具调用时插话会打断当前步骤**：隔离探针里两次 `steer` 都成功，但记录到 `Step interrupted`、可能没有最终结果；不带工具时改向成功，但第一段内容已经生成。不能宣称「立即打断原生成」。真机回归 `steer_opencode` 以最终回复为准。</span>
+- <span style="color:red">**App 默认私有 app-server 时，重开 ChatGPT.app 不能让它连共享守护进程**（旧 PID 重启命令已作废，不要再照做）。先 `tools/codex_daemon_mode.py status <会话>` 查清会话到底跑在哪个服务里。</span>
+- Claude 终端里开着的会话：信使落地 ≠ 当前轮已改向，要等当前工具调用结束；长命令要等它跑完，立即停用 `/stop`。
+- Cursor 仍不支持插话。
+
+### 9.5 测试与验证
+
+- 单测：`tests/test_steering_coordination.py`（Codex 回执、分页与旧轮次、增量读大记录、跨入口身份核对、未确认终态、绑定变更、准备期等待、启动窗口重试与窗口外不重试、新建会话 settling 不落桥 claude、同会话串行）；`tests/test_newsession_model.py` 的 `NewSessionOpeningWindowTest`；`tests/test_steering_opencode.py` 的启动回调不阻塞；`tests/test_steer_app.py` 的回执缺失 / 轮次不一致 / 中途断开。
+- 真机：`steer_claude steer_dm steer_first_turn steer_opencode steer_codex`，建群用例自动跑 `group_probe` 并在结束后解散本轮建的群。

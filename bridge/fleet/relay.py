@@ -678,6 +678,7 @@ class Relay:
         # 等送达 / 等回复各读各的 jsonl，可以并行。
         self._lock = threading.Lock()
         self._sid_locks: dict = {}
+        self._reply_locks: dict = {}
         self._sid_guard = threading.Lock()
         self._courier_lock = threading.Lock()
         self._attempts: dict = {}
@@ -823,6 +824,11 @@ class Relay:
             return False
         return self._now() - att.at < self.resend_guard_sec
 
+    def _handed(self, sid: str, text: str) -> bool:
+        """这句话是否已经交给信使、还没等到回复（⇒ 出错时只能说「未确认」）。"""
+        att = self._attempts.get(self._attempt_key(sid, text))
+        return bool(att is not None and att.handed and not att.replied)
+
     def _remember(self, sid: str, text: str, *, delivered: bool, replied: bool,
                   handed: bool = False) -> None:
         with self._lock:  # 几个会话并行发 ⇒ 这张表要锁着改
@@ -864,7 +870,7 @@ class Relay:
         if not text:
             return ActionResult(False, WHY_EMPTY, sid)
         with self._sid_guard:
-            lock = self._sid_locks.setdefault(sid, threading.Lock())
+            lock = self._reply_locks.setdefault(sid, threading.Lock())
         if not lock.acquire(blocking=False):
             return ActionResult(False, WHY_BUSY_RELAY, sid)
         try:
@@ -879,6 +885,10 @@ class Relay:
             return self._send_locked(sid, text, float(timeout or DEFAULT_TIMEOUT),
                                      float(delivery_timeout or DEFAULT_DELIVERY_TIMEOUT))
         except Exception as exc:  # 绝不抛给上层
+            if self._handed(sid, text):
+                # 已经交给信使了才出的错（多半是等回复时读坏了）：不能当「没送到」，再发一遍就是让它做两次
+                logger.warning("relay 发送 交出后出错 sid=%s %s", sid[:8], type(exc).__name__)
+                return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
             return ActionResult(False, friendly_error(exc, log_as=f"relay 发送失败 sid={sid}"), sid)
         finally:
             lock.release()
@@ -907,12 +917,37 @@ class Relay:
                                      float(delivery_timeout or DEFAULT_DELIVERY_TIMEOUT),
                                      wait_reply=False)
         except Exception as exc:  # 绝不抛给上层
+            if self._handed(sid, text):
+                # 已经交给信使了才出的错：不能当「没送到」，再发一遍就是让它做两次
+                logger.warning("relay 插话 交出后出错 sid=%s %s", sid[:8], type(exc).__name__)
+                return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
             return ActionResult(False, friendly_error(exc, log_as=f"relay 插话失败 sid={sid}"), sid)
         finally:
             lock.release()
 
     def _send_locked(self, sid: str, text: str, timeout: float, delivery_timeout: float,
                      wait_reply: bool = True) -> ActionResult:
+        if not wait_reply:
+            return self._deliver_locked(sid, text, delivery_timeout)
+        with self._sid_guard:
+            lock = self._sid_locks.setdefault(sid, threading.Lock())
+        deadline = self._now() + max(timeout, 0)
+        with lock:
+            delivered = self._deliver_locked(sid, text, min(timeout, delivery_timeout), with_offset=True)
+        if isinstance(delivered, ActionResult):
+            return delivered
+        path, offset = delivered
+        try:
+            reply = self._wait_reply(path, offset, deadline)
+        except Exception as exc:  # noqa: BLE001 —— 话已经落地了，读回复出错 ≠ 没送到
+            logger.warning("relay 等回复出错 sid=%s %s", sid[:8], type(exc).__name__)
+            return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
+        if reply is None:
+            return ActionResult(False, TEXT_TIMEOUT, sid, delivered=True)
+        self._remember(sid, text, delivered=True, replied=True)
+        return ActionResult(True, reply or TEXT_NO_REPLY_TEXT, sid, delivered=True)
+
+    def _deliver_locked(self, sid, text, delivery_timeout, *, with_offset=False):
         decision = self.check(sid)
         if not decision.ok or decision.target is None:
             return ActionResult(False, decision.why, sid)
@@ -928,22 +963,24 @@ class Relay:
             why = courier.write(target.name, wire)
             if why:
                 return ActionResult(False, why, sid)
-            ident = courier.identity()
-        deliver_by = self._now() + max(delivery_timeout, 0)
-        # `wait_reply=False`（插话）：只等落地，整个上限就是落地那段
-        deadline = deliver_by if not wait_reply else self._now() + max(timeout, 0)
-        hit, offset = self._wait_delivery(
-            target.jsonl, start, wire, ident,
-            deadline=min(deliver_by, deadline),
-        )
+            # 🔴 从这里起这句话**可能已经在路上了**：后面任何意外都只能说「未确认」，不能当没送到。
+            self._remember(sid, text, delivered=False, replied=False, handed=True)
+            try:
+                ident = courier.identity()
+                deliver_by = self._now() + max(delivery_timeout, 0)
+                hit, offset = self._wait_delivery(
+                    target.jsonl, start, wire, ident,
+                    deadline=deliver_by,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("relay 等落地出错 sid=%s %s", sid[:8], type(exc).__name__)
+                return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
         if hit is None:
             if deduped_risk:
                 # 接收端把一模一样的重复消息丢掉了（实测会给发送方一条 delivery notice）。
                 # 不能说「可能没送到」—— 上一条真送到了，再劝他重发等于让目标做两次。
                 return ActionResult(False, TEXT_DEDUPED, sid, delivered=True)
-            # 可能已经送到了（信使那一轮还没跑完），所以**也记一笔**挡自动重发
-            self._remember(sid, text, delivered=False, replied=False, handed=True)
-            return ActionResult(False, TEXT_NO_CONFIRM, sid, delivered=False)
+            return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
         self._remember(sid, text, delivered=True, replied=False)
         got_mode = hit.get("from_mode") or ""
         if got_mode and got_mode != target.mode_class:
@@ -951,14 +988,10 @@ class Relay:
             logger.warning("relay 送达但模式不同类 sid=%s from-mode=%s 目标=%s",
                            sid, got_mode, target.mode_class)
             return ActionResult(False, TEXT_HELD, sid, delivered=True)
-        if not wait_reply:
+        if not with_offset:
             # 插话：这句已经在它的输入队列里，回复由在跑的那一轮带回来，不在这里等
             return ActionResult(True, TEXT_DELIVERED_ONLY, sid, delivered=True)
-        reply = self._wait_reply(target.jsonl, offset, deadline)
-        if reply is None:
-            return ActionResult(False, TEXT_TIMEOUT, sid, delivered=True)
-        self._remember(sid, text, delivered=True, replied=True)
-        return ActionResult(True, reply or TEXT_NO_REPLY_TEXT, sid, delivered=True)
+        return target.jsonl, offset
 
     # ---------- 盯 jsonl ----------
 

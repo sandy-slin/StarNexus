@@ -11,8 +11,9 @@
 
 走 **官方 app-server 守护进程**：`$CODEX_HOME/app-server-control/app-server-control.sock`，
 上面跑的是 websocket + JSON-RPC，方法就是官方的 `turn/steer`。多个客户端能连同一个守护进程，
-**谁都能插进别人开的那一轮**，这正是我们要的。
+只操作这个服务实际加载的会话。桌面 App 也可能单独启动一个私有服务。
 
+    thread/loaded/list → 确认服务持有目标会话
     thread/turns/list  → 找出 status=inProgress 的那一轮
     turn/steer {threadId, expectedTurnId, input} → 插进去，回同一个 turnId
 
@@ -25,16 +26,16 @@
 `thread-follower-steer-turn`）。2026-11-30 09:50 Codex App 更新（ChatGPT.app 26.1120.50957）
 之后，那套跨窗口转发整块去掉了：socket 文件还在但没人监听，连上去就是
 `ConnectionRefusedError`，于是插话全退回排队 —— 这就是林森说的「有时插不进」。
-新版 App 自己改成连这个守护进程，所以我们跟着换成同一条官方路。
+仅当目标客户端也连接该服务时才可跨端插话。
 
 ## 边界
 
-- **只发 `thread/turns/list` 和 `turn/steer`**。不碰启动、打断、改设置、改权限。
+- 只核对加载状态、轮次和插话，不碰打断、改设置、改权限。
 - 守护进程没起来 ⇒ 安静返回「这条路不通」，调用方照旧排队。要不要把它拉起来由
   `ensure_daemon()` 决定，默认只在明确允许时才拉。
 - 这一轮已经结束 / 这个会话没有在跑的轮次 ⇒ 同样退回排队，不丢话。
-- <span>app-server 是实验功能，协议可能随 codex 升级变化</span>⇒ 失败一律当「不支持」处理，
-  并记进日志。codex 升级后要先跑 `docs/research/steering-probes/`。
+- 发出插话后收不到匹配回执则标记未确认，禁止自动排队或重发。
+- codex 升级后先跑 `docs/research/steering-probes/`。
 """
 
 from __future__ import annotations
@@ -69,11 +70,12 @@ _start_guard = threading.Lock()
 
 @dataclass(frozen=True)
 class SteerOutcome:
-    """`ok=True` 才是插进去了。`ok=False` 的意思是「这条路对这个会话不通」，调用方退回排队。"""
+    """只有明确未提交才可回退排队。"""
 
     ok: bool
     why: str = ""
     turn_id: str = ""
+    uncertain: bool = False
 
 
 def _home(codex_home: str = "") -> str:
@@ -179,7 +181,11 @@ class _Client:
         self._lock = threading.Lock()
         self._next_id = 0
         self._closed = threading.Event()
-        self._handshake()
+        try:
+            self._handshake()
+        except Exception:
+            self.sock.close()
+            raise
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
@@ -264,8 +270,8 @@ class _Client:
         self._next_id += 1
         want = self._next_id
         self._send({"jsonrpc": "2.0", "id": want, "method": method, "params": params})
-        deadline = time.time() + self.timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
             with self._lock:
                 for msg in self._msgs:
                     if msg.get("id") == want and ("result" in msg or "error" in msg):
@@ -273,30 +279,69 @@ class _Client:
             if self._closed.is_set():
                 raise OSError("守护进程断开了连接")
             time.sleep(0.02)
-        return {"error": {"message": "守护进程没给回执"}}
+        raise TimeoutError('守护进程没给回执')
 
     def notify(self, method: str, params: dict) -> None:
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
     def close(self) -> None:
         try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
             self.sock.close()
         except OSError:
             pass
 
 
+def connect(codex_home: str = '', timeout: float = 4.0) -> _Client:
+    if not available(codex_home):
+        raise OSError('共享服务不可用')
+    client = _Client(socket_path(codex_home), timeout)
+    try:
+        hello = client.request('initialize', {'clientInfo': {
+            'name': CLIENT_NAME, 'title': CLIENT_TITLE, 'version': CLIENT_VERSION}})
+        if not isinstance(hello.get('result'), dict):
+            raise OSError('共享服务握手失败')
+        client.notify('initialized', {})
+        return client
+    except Exception:
+        client.close()
+        raise
+
+
+def loaded(client: _Client, thread_id: str) -> bool:
+    params = {'limit': 100}
+    cursors = set()
+    for page in range(10):
+        result = client.request('thread/loaded/list', params).get('result') or {}
+        if not isinstance(result.get('data'), list):
+            raise OSError('无法确认共享会话列表')
+        if thread_id in result['data']:
+            return True
+        cursor = result.get('nextCursor')
+        if not cursor:
+            return False
+        if cursor in cursors:
+            break
+        cursors.add(cursor)
+        params = {'limit': 100, 'cursor': cursor}
+    raise OSError('共享会话列表不完整')
+
+
 def running_turn(client: _Client, thread_id: str) -> str:
     """这个会话现在在跑的那一轮。没有在跑的 ⇒ 空串。"""
-    got = client.request("thread/turns/list", {"threadId": thread_id})
+    got = client.request("thread/turns/list", {"threadId": thread_id, 'limit': 1,
+                                               'sortDirection': 'desc', 'itemsView': 'notLoaded'})
     rows = ((got.get("result") or {}).get("data")) or []
-    for row in reversed(rows):
-        if isinstance(row, dict) and row.get("status") == "inProgress":
-            return str(row.get("id") or "")
+    if rows and isinstance(rows[0], dict) and rows[0].get('status') == 'inProgress':
+        return str(rows[0].get('id') or '')
     return ""
 
 
 def steer(thread_id: str, text: str, *, codex_home: str = "",
-          timeout: float = REQUEST_TIMEOUT_SEC, allow_start: bool = True) -> SteerOutcome:
+          timeout: float = 4.0, allow_start: bool = False) -> SteerOutcome:
     """把一句话插进 Codex 正在跑的那一轮。插不进 ⇒ `ok=False`，调用方退回排队。"""
     thread_id = str(thread_id or "").strip().lower()
     text = str(text or "").strip()
@@ -305,16 +350,15 @@ def steer(thread_id: str, text: str, *, codex_home: str = "",
     if not ensure_daemon(codex_home, allow_start=allow_start):
         return SteerOutcome(False, "电脑上的 Codex 服务没在跑。")
     client = None
+    submitted = False
     try:
-        client = _Client(socket_path(codex_home), timeout)
-        hello = client.request("initialize", {"clientInfo": {
-            "name": CLIENT_NAME, "title": CLIENT_TITLE, "version": CLIENT_VERSION}})
-        if "result" not in hello:
-            return SteerOutcome(False, "连上了 Codex 服务但没握上手。")
-        client.notify("initialized", {})
+        client = connect(codex_home, timeout)
+        if not loaded(client, thread_id):
+            return SteerOutcome(False, '共享服务未加载该会话，可能由桌面或终端独占。')
         turn = running_turn(client, thread_id)
         if not turn:
             return SteerOutcome(False, "这个会话现在没有在跑的轮次。")
+        submitted = True
         got = client.request("turn/steer", {
             "threadId": thread_id, "expectedTurnId": turn,
             "input": [{"type": "text", "text": text}]})
@@ -322,15 +366,17 @@ def steer(thread_id: str, text: str, *, codex_home: str = "",
             why = str((got.get("error") or {}).get("message") or "")
             logger.info("插话 没插进 会话=%s 原因=%s", thread_id[:8], why[:120])
             return SteerOutcome(False, why)
-        back = str((got.get("result") or {}).get("turnId") or turn)
+        back = (got.get('result') or {}).get('turnId')
+        if back != turn:
+            return SteerOutcome(False, '插话回执与目标轮次不一致。', uncertain=True)
         logger.info("插话 插进 会话=%s 字数=%d 这一轮=%s", thread_id[:8], len(text), back[:8])
         return SteerOutcome(True, "", back)
     except (OSError, socket.timeout) as exc:
         logger.info("插话 连不上 会话=%s %s", thread_id[:8], type(exc).__name__)
-        return SteerOutcome(False, "连不上电脑上的 Codex 服务。")
+        return SteerOutcome(False, "连不上电脑上的 Codex 服务。", uncertain=submitted)
     except Exception:  # noqa: BLE001 —— 实验协议，任何意外都当「这条路不通」
         logger.exception("插话 出错 会话=%s", thread_id[:8])
-        return SteerOutcome(False, "插话没成功。")
+        return SteerOutcome(False, "插话没成功。", uncertain=submitted)
     finally:
         if client is not None:
             client.close()

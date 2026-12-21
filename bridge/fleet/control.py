@@ -311,7 +311,8 @@ class FleetControl:
             held.release()
 
     def _send(self, tool: str, sid: str, text: str, *, policy: Any = None, approval_dir: str = "",
-              timeout: float = 600, relay: bool = False, model: str = "", effort: str = "") -> ActionResult:
+              timeout: float = 600, relay: bool = False, model: str = "", effort: str = "",
+              on_delivery: Optional[Callable] = None) -> ActionResult:
         """按家分派。三家的 send 都在锁里**再查一次**有没有人占着，这里不重复查。
 
         `relay=True`：走「进会话聊天」那条路（adapter 的 `relay()`）。Codex / Cursor 的
@@ -360,19 +361,22 @@ class FleetControl:
             extra = _model_kw(model, effort if can(tool, "effort") else "") if tool in ("codex", "opencode") else {}
             if tool == "codex" and approval_dir:
                 extra["approval_dir"] = approval_dir
+            if tool == 'codex' and relay and on_delivery and hasattr(adapter, 'relay'):
+                extra['on_delivery'] = on_delivery
             return method(sid, text, timeout=timeout, mode=mode, **extra)
         except Exception as exc:
             # 不带前缀：app.py 那边已经套了「❌ 没发进去：」，再加一层就是「没发进去：没发出去：」
             return ActionResult(False, friendly_error(exc, log_as=f"会话总控发送失败 tool={tool}"), sid)
 
-    def relay_queued(self, tool: str, sid: str, text: str, timeout: float = 600) -> ActionResult:
+    def relay_queued(self, tool: str, sid: str, text: str, timeout: float = 600,
+                     on_delivery: Optional[Callable] = None) -> ActionResult:
         """上一句还在等时再来一句：排到电脑上开着的那个会话的队列里，等这句的回复。不适用 ⇒ ok=False 且 text 为空。"""
         adapter = self.fleet.adapter(tool)
         method = getattr(adapter, "relay_queued", None) if adapter is not None else None
         if method is None:
-            return ActionResult(False, "", sid)
+            return ActionResult(False, '这句没有插入，当前工具没有可用的排队通道。', sid)
         try:
-            return method(sid, text, timeout=timeout)
+            return method(sid, text, timeout=timeout, on_delivery=on_delivery)
         except Exception as exc:
             return ActionResult(False, friendly_error(exc, log_as=f"排队失败 tool={tool}"), sid)
 
@@ -387,11 +391,12 @@ class FleetControl:
         try:
             return method(sid, text)
         except Exception as exc:
-            return ActionResult(False, friendly_error(exc, log_as=f"中途插话失败 tool={tool}"), sid)
+            logger.warning('插话回执异常 tool=%s error=%s', tool, type(exc).__name__)
+            return ActionResult(False, '未确认插话是否送达，未自动重发。', sid, uncertain=True)
 
     def start(self, tool: str, cwd: str, text: str, *, policy: Any = None, approval_dir: str = "",
               timeout: float = 600, model: str = "", on_pid: Any = None, effort: str = "",
-              fork_from: str = "", session_id: str = "") -> ActionResult:
+              fork_from: str = "", session_id: str = "", on_ready: Optional[Callable] = None) -> ActionResult:
         """`fork_from`：复制那个会话的上下文开新会话（同一个工具）。手机上「➕ 新建会话」：在 `cwd` 新开一个会话，`text` 是第一句。
 
         闸门和 `send()` 同一套：工作目录先过 `policy.resolve_workspace`；Claude 按手机档位 + 审批钩子；
@@ -414,6 +419,8 @@ class FleetControl:
                 extra["on_pid"] = on_pid
             if fork_from and can(tool, "fork"):
                 extra["fork_from"] = fork_from
+            if tool in ('claude', 'codex', 'opencode') and on_ready:
+                extra['on_ready'] = on_ready
             if session_id and tool == "claude":
                 # 先定好会话号：这一轮还在跑时，桥上就能按它插话（新建会话第一轮）
                 extra["session_id"] = session_id

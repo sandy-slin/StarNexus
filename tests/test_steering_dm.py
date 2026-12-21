@@ -170,7 +170,8 @@ class FirstTurnSteerTest(unittest.TestCase):
         from bridge.fleet.newsession import INFLIGHT_ID
 
         bridge, said = new_session_bridge(True, ("codex", INFLIGHT_ID))
-        self.assertFalse(asyncio.run(bridge._maybe_send_to_fleet("dm:u1", "oc_dm", "x")))
+        self.assertTrue(asyncio.run(bridge._maybe_send_to_fleet("dm:u1", "oc_dm", "x")))
+        self.assertIn('未发送', said[0])
         self.assertEqual(bridge.fleet.steered, [])
 
 

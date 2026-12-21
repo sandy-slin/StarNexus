@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import tomllib
+import weakref
 from dataclasses import dataclass
 
 import lark_oapi as lark
@@ -327,6 +328,13 @@ def _group_how_to_talk(report=None, here: bool = False, proven: bool = False) ->
 # 隔太久就不自动发了：那句话是他十几分钟前的想法，现在未必还要（照实说没发）。
 # 一轮在跑时最多再排几句在它后面（再多就照原来的提示，免得一口气排一串）
 QUEUE_AFTER_MAX = 3
+# 上一句还在准备（现查会话、确认权限）没登记上「在飞」时，第二句最多等它这么久（秒）。
+STEER_PREPARE_WAIT_SEC = 5.0
+# 第一句刚登记上「在飞」、工具还没登记上「在跑的这一轮」时，插话在这一段里重试（秒）。
+STEER_STARTUP_RETRY_SEC = 8.0
+STEER_STARTUP_POLL_SEC = 0.3
+# 只有第一句登记在飞后这么久之内才重试；早就跑起来的轮次插不进，照旧走排队。
+STEER_STARTUP_WINDOW_SEC = 20.0
 HELD_TTL_SEC = 10 * 60
 # 确认前最多先记这么多句。再多说明他在群里聊别的，不是在等这张卡。
 HELD_MAX = 5
@@ -569,6 +577,8 @@ class _FleetWaitCard:
         took = _fmt_elapsed(int(time.monotonic() - self._started))
         if result is not None and getattr(result, "ok", False):
             head = "✅ 它回了"
+        elif getattr(result, 'uncertain', False):
+            head = '送达状态待确认，未自动重发'
         elif _stopped_by_owner(result):
             head = "⏹ 已停下"
         elif _waiting_approval(result):
@@ -616,6 +626,18 @@ def _full_access(policy):
     """飞书上开的会话（一张卡 / `/ns` / CEO 子任务）用的档位：全部授权，仍被本机上限压住。"""
     with_mode = getattr(policy, "with_mode", None)
     return with_mode("trusted") if with_mode is not None else policy
+
+
+def _new_session_over_text(event) -> str:
+    """新会话那一步（首轮 + 建群登记）刚结束时，私聊里那句没发出去的话怎么回。"""
+    note = getattr(event, "note", "")
+    if note == "failed":
+        return "新会话没开成，这句没有发送。请重新发一次。"
+    if note == "dm":
+        return "新会话第一轮刚结束，这句没有发送。请在这里再说一次。"
+    if note == "group":
+        return "新会话已经开好并建了群，这句没有发送。请到新群里说。"
+    return "新会话这一步刚结束，这句没有发送。请到新群里看看，或在这里再说一次。"
 
 
 def _toast_for(text: str) -> str:
@@ -3740,6 +3762,23 @@ class Bridge(CeoUIMixin):
         return bound is not None and not bound.on and (bound.tool, bound.id) == (tool, sid)
 
     async def _try_steer(self, scope: str, chat_id: str, target, text: str) -> bool:
+        locks = self.__dict__.setdefault('_steer_locks', weakref.WeakValueDictionary())
+        key = (target.tool, target.id)
+        lock = locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            binds = getattr(self, 'chat_binds', None)
+            bound = binds.of_scope(scope) if binds and hasattr(binds, 'of_scope') else None
+            if (bound and (not bound.on or (bound.tool, bound.id) != key)) or getattr(self, '_talk_quit', {}).get(scope):
+                self._say(chat_id, '会话绑定已改变，这句没有发送。')
+                return True
+            if scope not in getattr(self, '_opening_sessions', {}):
+                pending = getattr(self.fleet, 'peek_pending', lambda scope: None)(scope)
+                if pending and (pending.tool, pending.id) != key:
+                    self._say(chat_id, '会话已切换，这句没有发送。')
+                    return True
+            return await self._steer_one(scope, chat_id, target, text)
+
+    async def _steer_one(self, scope: str, chat_id: str, target, text: str) -> bool:
         """同一个会话这一轮还在跑 ⇒ 把这句插进去（docs/product/steering.md）。插进去了返回 True。
 
         和正常发送一样先过暂停和审查；插不进（工具不支持、这一轮刚结束、不是桥起的）⇒ False，走原来的提示。
@@ -3759,13 +3798,30 @@ class Bridge(CeoUIMixin):
                 logger.info("中途插话 拒收：审查拦下 tool=%s 会话=%s", target.tool, str(target.id)[:8])
                 self._say(chat_id, f"⛔️ {decision.reason}")
                 return True
-        try:
-            got = await asyncio.to_thread(control.steer, target.tool, target.id, text)
-        except Exception:  # noqa: BLE001
-            logger.debug("中途插话失败", exc_info=True)
-            return False
-        logger.info("中途插话 结果=%s tool=%s 会话=%s 字数=%d", "插进" if got.ok else "没插进",
-                    target.tool, str(target.id)[:8], len(text))
+        started = time.monotonic()
+        key = (target.tool, target.id)
+        first_at = getattr(self, "_fleet_started_at", {}).get(key)
+        deadline = started + STEER_STARTUP_RETRY_SEC
+        while True:
+            try:
+                got = await asyncio.to_thread(control.steer, target.tool, target.id, text)
+            except Exception:  # noqa: BLE001
+                self._say(chat_id, '未确认插话是否送达，未自动重发。')
+                return True
+            uncertain = getattr(got, 'uncertain', False)
+            now = time.monotonic()
+            if (got.ok or uncertain or got.delivered or first_at is None
+                    or now - first_at > STEER_STARTUP_WINDOW_SEC or now >= deadline
+                    or key not in getattr(self, "_fleet_inflight", {}).values()):
+                break
+            logger.info("中途插话 这一轮还没登记上 稍后再试 tool=%s 会话=%s", target.tool, str(target.id)[:8])
+            await asyncio.sleep(STEER_STARTUP_POLL_SEC)
+        outcome = '未确认' if uncertain else '插进' if got.ok else '没插进'
+        logger.info('中途插话 结果=%s tool=%s 会话=%s 字数=%d 回执耗时=%.3fs', outcome,
+                    target.tool, str(target.id)[:8], len(text), time.monotonic() - started)
+        if uncertain or (not got.ok and got.delivered):
+            self._say(chat_id, got.text or '未确认插话是否送达，未自动重发。')
+            return True
         if not got.ok:
             return False
         self._say(chat_id, got.text or "↪️ 已插进正在跑的这一轮。")
@@ -3806,16 +3862,21 @@ class Bridge(CeoUIMixin):
         if queued.get(key, 0) >= QUEUE_AFTER_MAX:
             return False
         queued[key] = queued.get(key, 0) + 1
-        self._say(chat_id, "这一轮在电脑上跑着，插不进当前这一步；这句已排在它后面，这一轮做完就处理，不用重发。")
-        logger.info("对话模式 排在后面 tool=%s 会话=%s 字数=%d", target.tool, str(target.id)[:8], len(text))
+        logger.info('对话模式 尝试排队 tool=%s 会话=%s 字数=%d', target.tool, str(target.id)[:8], len(text))
+        loop = asyncio.get_running_loop()
+
+        def accepted(note):
+            loop.call_soon_threadsafe(self._say, chat_id, note)
 
         async def wait_reply():
             try:
                 got = await asyncio.to_thread(
                     control.relay_queued, target.tool, target.id, text,
-                    timeout=float(getattr(policy, "turn_timeout_sec", 600) or 600))
+                    timeout=float(getattr(policy, "turn_timeout_sec", 600) or 600),
+                    **({'on_delivery': accepted} if target.tool == 'codex' else {}))
             except Exception:  # noqa: BLE001
                 logger.exception("排在后面那句等回复失败")
+                self._say(chat_id, '未能确认排队结果，没有自动重发。')
                 return
             finally:
                 queued[key] = max(0, queued.get(key, 1) - 1)
@@ -3825,14 +3886,43 @@ class Bridge(CeoUIMixin):
                 from .reply import normalize as _md_normalize
 
                 await self._send_reply_maybe_doc(chat_id, f"🖥 {target.label}", _md_normalize(got.text), "")
-            elif got.text:
-                self._say(chat_id, got.text)
+            else:
+                self._say(chat_id, got.text or '这句没有插入，也没有排队。请查看当前会话。')
 
         asyncio.create_task(wait_reply())
         return True
 
     async def _maybe_send_to_fleet(self, scope: str, chat_id: str, text: str) -> bool:
-        """这个聊天有待发目标 ⇒ 把这条发过去，回复贴回来。没有目标返回 False（走正常流程）。"""
+        """这个聊天有待发目标 ⇒ 把这条发过去，回复贴回来。没有目标返回 False（走正常流程）。
+
+        🔴 同一聊天上一句还在准备（现查会话、确认权限）、还没登记上「在飞」时，第二句先等它登记上：
+        否则第二句会当自己是第一句去发，被工具的发送锁挡回来（「上一条还没回完」）。
+        """
+        control = getattr(self, "fleet", None)
+        if control is None:
+            return False
+        preparing = self.__dict__.setdefault("_fleet_preparing", {})
+        deadline = time.monotonic() + STEER_PREPARE_WAIT_SEC
+        while scope not in getattr(self, "_fleet_inflight", {}):
+            earlier = preparing.get(scope)
+            if earlier is None:
+                break
+            try:
+                await asyncio.wait_for(earlier.wait(), timeout=max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                logger.info("对话模式 等上一句登记在飞超时 scope=%s", scope[:16])
+                break
+        marker = asyncio.Event()
+        preparing[scope] = marker
+        try:
+            return await self._send_to_fleet(scope, chat_id, text)
+        finally:
+            if preparing.get(scope) is marker:
+                preparing.pop(scope, None)
+            marker.set()
+
+    async def _send_to_fleet(self, scope: str, chat_id: str, text: str) -> bool:
+        """`_maybe_send_to_fleet` 的正文：摆好目标、判在飞、发出去、等回复。"""
         control = getattr(self, "fleet", None)
         if control is None:
             return False
@@ -3855,11 +3945,39 @@ class Bridge(CeoUIMixin):
         if self._restart_talk_offer(scope, chat_id, text):
             return True
         target, expired = control.peek_pending_fresh(scope)
+        if getattr(self, '_opening_sessions', {}).get(scope) is not None:
+            # 🔴 新会话还在「起会话编号 → 第一轮 → 建群登记」这一段里：这句话是想对新会话说的，
+            # 既不能落进桥自己的 claude（另一个项目、另一套权限），也不能在编号还没登记时硬发。
+            target = None
+            deadline = time.monotonic() + STEER_PREPARE_WAIT_SEC
+            waited = None
+            while True:
+                opening = getattr(self, '_opening_sessions', {}).get(scope)
+                if opening is None:
+                    break
+                waited = opening
+                try:
+                    await asyncio.wait_for(opening.wait(), timeout=max(0.0, deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    self._say(chat_id, '新会话还在准备（起会话 / 建群），这句未发送。等几秒到新群里说。')
+                    return True
+                if getattr(self, '_opening_sessions', {}).get(scope) is opening:
+                    break  # 会话编号登记好了、第一轮在跑 ⇒ 往下按「在飞」插话
+            if waited is None or getattr(self, '_opening_sessions', {}).get(scope) is not waited:
+                # 这一段已经结束。只有「没建成群、新会话就留在这个聊天里」才接着按对话模式发；
+                # 建了群 / 没开成 ⇒ 明说没发，不让它悄悄落进另一个会话或桥自己的 claude。
+                target, expired = control.peek_pending_fresh(scope)
+                if waited is None or getattr(waited, 'note', '') != 'dm' or target is None:
+                    self._say(chat_id, _new_session_over_text(waited))
+                    return True
         if target is None:
             # 新建会话的第一轮还在跑、群还没建好 ⇒ 这句也插进去（1.8.0），不落进桥自己的 claude
             busy = (getattr(self, "_fleet_inflight", {}) or {}).get(scope)
             from .fleet.newsession import INFLIGHT_ID as _NEW_ID
 
+            if busy and busy[1] == _NEW_ID:
+                self._say(chat_id, '还没有可插话的会话编号，这句未发送。请在新群里补充。')
+                return True
             if busy and busy[1] != _NEW_ID:
                 from types import SimpleNamespace
 
@@ -3946,9 +4064,17 @@ class Bridge(CeoUIMixin):
                 return True
 
         inflight = self._fleet_inflight
+        if (target.tool, target.id) in inflight.values():
+            if await self._try_steer(scope, chat_id, target, text):
+                return True
+            if await self._try_queue_after(scope, chat_id, target, text):
+                return True
+            self._say(chat_id, '另一个入口正在处理这个会话，这句没有插入或排队。')
+            return True
         logger.info("对话模式 发出 tool=%s 会话=%s 字数=%d", target.tool, str(target.id)[:8], len(text))
         sent_at = time.monotonic()
         inflight[scope] = (target.tool, target.id)
+        self.__dict__.setdefault("_fleet_started_at", {})[(target.tool, target.id)] = sent_at
         # 等的这段时间：一张原地刷新的等待卡（体验侦察 Top4，见 _FleetWaitCard）。能停才挂「停下」。
         try:
             known = control.cached(target.tool, target.id)
@@ -3985,14 +4111,22 @@ class Bridge(CeoUIMixin):
             # `relay=True`：电脑上正开着的会话走「进会话聊天」那条路（消息进它的输入队列，
             # 不分叉、不打断）；没人占着的还是走 resume（同步拿回复，更快）。选路在 control.send。
             choice = self._effective_model(target.tool, target.id)
+            loop = asyncio.get_running_loop()
+
+            def accepted(note):
+                loop.call_soon_threadsafe(self._say, chat_id, note)
+
             result = await asyncio.to_thread(
                 control.send, target.tool, target.id, text,
                 policy=policy, approval_dir=approval_dir,
                 timeout=float(getattr(policy, "turn_timeout_sec", 600) or 600),
                 relay=True, model=choice.model, effort=choice.effort,
+                **({'on_delivery': accepted} if target.tool == 'codex' else {}),
             )
         finally:
             inflight.pop(scope, None)
+            if (target.tool, target.id) not in inflight.values():
+                self.__dict__.get("_fleet_started_at", {}).pop((target.tool, target.id), None)
             pusher = getattr(self, "group_pusher", None)
             if pusher is not None and str(scope).startswith("group:"):
                 try:
@@ -4023,7 +4157,7 @@ class Bridge(CeoUIMixin):
         moved_away = self._moved_away(scope, target.tool, target.id)
         if quit_asked or moved_away:
             control.clear_pending(scope)
-        elif result.delivered or result.ok:
+        elif result.delivered or result.ok or getattr(result, 'uncertain', False):
             if not switched:
                 control.set_pending(scope, target.tool, target.id)
         else:
@@ -4057,7 +4191,9 @@ class Bridge(CeoUIMixin):
         else:
             tail = f"\n\n{TALKING_PREFIX} {target.label} {TALKING_SUFFIX}"
             buttons = self._talk_buttons(target.tool, target.id)
-        if result.ok:
+        if getattr(result, 'uncertain', False):
+            self._say(chat_id, result.text or '未确认送达，未自动重发。')
+        elif result.ok:
             # 回复可能很长 ⇒ 走 replier.send：那里过 redact.py 的脱敏 + 按上限分段。
             # 纯文本 post 带不了按钮 ⇒ 后面跟一张只放按钮的小卡片（长回复不塞进卡片：30KB 上限）。
             # 🔴 先把回复本身的代码块收好口，再拼尾巴。2026-11-05 体验审查实测：回复里
@@ -5746,6 +5882,7 @@ class Bridge(CeoUIMixin):
                 self._say(chat_id, f"⛔️ {decision.reason}")
                 return True
         tool, cwd = armed["tool"], armed["cwd"]
+        started_mono = time.monotonic()
         # 1.3.0：飞书上开的会话一律「全部授权」（仍被本机上限压住）
         policy = _full_access(policy)
         state.disarm(scope)
@@ -5758,6 +5895,9 @@ class Bridge(CeoUIMixin):
         else:
             new_sid = ""
         inflight[scope] = (tool, new_sid or INFLIGHT_ID)
+        # 这一轮起始时间：从这里起 20 秒内，「还没登记上在跑的那一轮」时插话会重试（见 `_steer_one`）。
+        own_keys = [(tool, new_sid or INFLIGHT_ID)]
+        self.__dict__.setdefault("_fleet_started_at", {})[own_keys[0]] = started_mono
         logger.info("新建会话 发出 tool=%s 字数=%d", tool, len(text))
         quiet = bool(card_msg_id)
         if not quiet:
@@ -5773,6 +5913,19 @@ class Bridge(CeoUIMixin):
         wait_task = asyncio.create_task(wait_card.run(wait_stop))
         result = None
         started_at = time.time()
+        opening = asyncio.Event()
+        settling = asyncio.Event()
+        settling.phase = "settling"
+        self.__dict__.setdefault('_opening_sessions', {})[scope] = opening
+        loop = asyncio.get_running_loop()
+
+        def ready(sid):
+            if self._opening_sessions.get(scope) is opening:
+                inflight[scope] = (tool, sid)
+                own_keys.append((tool, sid))
+                self.__dict__.setdefault("_fleet_started_at", {})[(tool, sid)] = time.monotonic()
+                opening.set()
+
         try:
             approval_dir = (self._fleet_approval_dir(tool, "new-" + scope, policy, cwd)
                             if tool in ("claude", "codex") else "")
@@ -5785,8 +5938,15 @@ class Bridge(CeoUIMixin):
                 model=start_model, effort=start_effort,
                 **({"fork_from": armed["fork_from"]} if armed.get("fork_from") else {}),
                 **({"session_id": new_sid} if new_sid else {}),
+                **({'on_ready': lambda sid: loop.call_soon_threadsafe(ready, sid)}
+                   if tool in ('claude', 'codex', 'opencode') else {}),
             )
         finally:
+            # 🔴 第一轮已经结束、但还没建好群、还没摆上待发目标：这一段私聊里补的一句话不能落进桥自己的 claude。
+            # 所以这里先不撤启动标记，改成 `settling`（等登记完成再撤，见下面 finally）。
+            if self._opening_sessions.get(scope) is opening:
+                self._opening_sessions[scope] = settling
+            opening.set()
             inflight.pop(scope, None)
             wait_stop.set()
             try:
@@ -5794,84 +5954,97 @@ class Bridge(CeoUIMixin):
                 await wait_card.finish(result)
             except Exception:  # noqa: BLE001
                 logger.debug("等待卡收尾失败", exc_info=True)
-        logger.info("新建会话 结果 ok=%s tool=%s 会话=%s", result.ok, tool, str(result.session_id)[:8] or "-")
-        if out is not None:
-            out["sid"] = result.session_id or ""
-        if not result.session_id:
-            if quiet and out is not None:
-                out["error"] = result.text or "没开成"
+        try:
+            real_sid = str(getattr(result, "session_id", "") or "")
+            logger.info("新建会话 结果 ok=%s tool=%s 会话=%s", result.ok, tool, str(result.session_id)[:8] or "-")
+            if out is not None:
+                out["sid"] = result.session_id or ""
+            if not result.session_id:
+                settling.note = "failed"
+                if quiet and out is not None:
+                    out["error"] = result.text or "没开成"
+                    return True
+                self._say_with_buttons(chat_id, f"❌ 没开成：{result.text}",
+                                       [_do_button("newsession", "➕ 再试一次"), _do_button("sessions")])
                 return True
-            self._say_with_buttons(chat_id, f"❌ 没开成：{result.text}",
-                                   [_do_button("newsession", "➕ 再试一次"), _do_button("sessions")])
-            return True
-        # 🔴 新会话是主人自己从手机开的，权限说明在选项目时已经给过 ⇒ 记成确认（和建群那条同一套记法），
-        # 之后会话改名 / 换项目 / 在电脑上打开，照旧会再问。
-        clicker = scope[3:] if scope.startswith("dm:") else ""
-        perms = getattr(self, "session_perms", None)
-        if perms is not None:
-            perms.mark_feishu(tool, result.session_id)
-        mp = getattr(self, "model_prefs", None)
-        model_warn = ""
-        if mp is not None and (armed.get("model") or armed.get("effort")):
-            saved = mp.set_session(tool, result.session_id, model=armed.get("model") or None,
-                                   effort=armed.get("effort") or None)
-            # 🔴 2026-12-06 真机（FC-20 / ns_one_line）：`/ns codex … luna high`，上游模型列表里已经没有
-            # gpt-6-luna ⇒ set_session 校验不过、悄悄返回 False，会话实际用了默认的 gpt-6-astra，
-            # 用户以为是 luna。改成照实说一句，让他知道实际用的是哪个。
-            if not saved and armed.get("model"):
-                eff = mp.effective(tool, result.session_id)
-                model_warn = (f"⚠️ 你指定的模型 {armed['model']} 这台电脑上的 {tool} 现在列表里没有，"
-                              f"这次用的是默认的 {eff.model or '工具默认'}。要换就点状态卡上的「🧠 模型」。")
-                logger.warning("新建会话 指定模型不在列表里 tool=%s model=%s", tool, armed["model"])
-        if not hasattr(self, "_new_session_cwd"):
-            self._new_session_cwd = {}
-        self._new_session_cwd[result.session_id] = cwd
-        store = getattr(self, "session_names", None)
-        if store is not None:
-            store.put(result.session_id, name=armed.get("name") or "", cwd=cwd)
-        if armed.get("name"):
-            if not hasattr(self, "_new_session_name"):
-                self._new_session_name = {}
-            self._new_session_name[result.session_id] = armed["name"]
-            name_session = getattr(control, "set_name", None)
-            if name_session is not None:
-                name_session(tool, result.session_id, armed["name"])
-        pusher = getattr(self, "group_pusher", None)
-        if pusher is not None:
-            try:
-                pusher.note_relay(tool, result.session_id, started_at)
-            except Exception:  # noqa: BLE001
-                logger.debug("记新会话首轮失败", exc_info=True)
-        group_bound = await self._open_session_group(chat_id, scope, clicker, tool, result.session_id,
-                                                     **({"quiet_dm": True} if quiet else {}))
-        if out is not None:
-            out["bound"] = group_bound
-        target_scope = group_bound.scope if group_bound is not None else scope
-        target_chat_id = group_bound.chat_id if group_bound is not None else chat_id
-        if model_warn:
-            self._say(target_chat_id, model_warn)
-        target = control.set_pending(target_scope, tool, result.session_id)
-        self._sync_talk_marker(target_scope)
-        from .fleet.cards import TALKING_PREFIX, TALKING_SUFFIX
-        from .reply import normalize as _md_normalize
+            # 🔴 新会话是主人自己从手机开的，权限说明在选项目时已经给过 ⇒ 记成确认（和建群那条同一套记法），
+            # 之后会话改名 / 换项目 / 在电脑上打开，照旧会再问。
+            clicker = scope[3:] if scope.startswith("dm:") else ""
+            perms = getattr(self, "session_perms", None)
+            if perms is not None:
+                perms.mark_feishu(tool, result.session_id)
+            mp = getattr(self, "model_prefs", None)
+            model_warn = ""
+            if mp is not None and (armed.get("model") or armed.get("effort")):
+                saved = mp.set_session(tool, result.session_id, model=armed.get("model") or None,
+                                       effort=armed.get("effort") or None)
+                # 🔴 2026-12-06 真机（FC-20 / ns_one_line）：`/ns codex … luna high`，上游模型列表里已经没有
+                # gpt-6-luna ⇒ set_session 校验不过、悄悄返回 False，会话实际用了默认的 gpt-6-astra，
+                # 用户以为是 luna。改成照实说一句，让他知道实际用的是哪个。
+                if not saved and armed.get("model"):
+                    eff = mp.effective(tool, result.session_id)
+                    model_warn = (f"⚠️ 你指定的模型 {armed['model']} 这台电脑上的 {tool} 现在列表里没有，"
+                                  f"这次用的是默认的 {eff.model or '工具默认'}。要换就点状态卡上的「🧠 模型」。")
+                    logger.warning("新建会话 指定模型不在列表里 tool=%s model=%s", tool, armed["model"])
+            if not hasattr(self, "_new_session_cwd"):
+                self._new_session_cwd = {}
+            self._new_session_cwd[result.session_id] = cwd
+            store = getattr(self, "session_names", None)
+            if store is not None:
+                store.put(result.session_id, name=armed.get("name") or "", cwd=cwd)
+            if armed.get("name"):
+                if not hasattr(self, "_new_session_name"):
+                    self._new_session_name = {}
+                self._new_session_name[result.session_id] = armed["name"]
+                name_session = getattr(control, "set_name", None)
+                if name_session is not None:
+                    name_session(tool, result.session_id, armed["name"])
+            pusher = getattr(self, "group_pusher", None)
+            if pusher is not None:
+                try:
+                    pusher.note_relay(tool, result.session_id, started_at)
+                except Exception:  # noqa: BLE001
+                    logger.debug("记新会话首轮失败", exc_info=True)
+            group_bound = await self._open_session_group(chat_id, scope, clicker, tool, result.session_id,
+                                                         **({"quiet_dm": True} if quiet else {}))
+            if out is not None:
+                out["bound"] = group_bound
+            target_scope = group_bound.scope if group_bound is not None else scope
+            target_chat_id = group_bound.chat_id if group_bound is not None else chat_id
+            settling.note = "group" if group_bound is not None else "dm"
+            if model_warn:
+                self._say(target_chat_id, model_warn)
+            target = control.set_pending(target_scope, tool, result.session_id)
+            self._sync_talk_marker(target_scope)
+            from .fleet.cards import TALKING_PREFIX, TALKING_SUFFIX
+            from .reply import normalize as _md_normalize
 
-        tail = f"\n\n{TALKING_PREFIX} {target.label} {TALKING_SUFFIX}"
-        if result.ok:
-            body = _md_normalize(result.text or "")
-            await self._send_reply_maybe_doc(target_chat_id, f"🆕 {target.label}", body, tail)
-            choice = self._choice_buttons(target_scope, target_chat_id, tool, result.session_id,
-                                          result.text or "")
-            if choice:
-                self._send_buttons(target_chat_id, choice)
-        elif _waiting_approval(result):
-            self._say(target_chat_id, f"🔒 会话已经开了，{target.label} {result.text}{tail}")
-        else:
-            self._say(target_chat_id, f"⚠️ 会话已经开了，但这一句没正常回完：{result.text}{tail}")
-        self._send_buttons(target_chat_id, self._talk_buttons(target.tool, target.id))
-        if tool in ("claude", "codex"):
-            self._fleet_ask_approval(target_scope, target_chat_id, tool, result.session_id,
-                                     f"fleet:{tool}:new-{scope}")
-        return True
+            tail = f"\n\n{TALKING_PREFIX} {target.label} {TALKING_SUFFIX}"
+            if result.ok:
+                body = _md_normalize(result.text or "")
+                await self._send_reply_maybe_doc(target_chat_id, f"🆕 {target.label}", body, tail)
+                choice = self._choice_buttons(target_scope, target_chat_id, tool, result.session_id,
+                                              result.text or "")
+                if choice:
+                    self._send_buttons(target_chat_id, choice)
+            elif _waiting_approval(result):
+                self._say(target_chat_id, f"🔒 会话已经开了，{target.label} {result.text}{tail}")
+            else:
+                self._say(target_chat_id, f"⚠️ 会话已经开了，但这一句没正常回完：{result.text}{tail}")
+            self._send_buttons(target_chat_id, self._talk_buttons(target.tool, target.id))
+            if tool in ("claude", "codex"):
+                self._fleet_ask_approval(target_scope, target_chat_id, tool, result.session_id,
+                                         f"fleet:{tool}:new-{scope}")
+            return True
+        finally:
+            # 登记完成（或没开成 / 出错）：新会话这段到此结束，之后的话按平常的对话模式走。
+            opening.note = getattr(settling, "note", "")
+            started = self.__dict__.get("_fleet_started_at", {})
+            for key in own_keys:  # 只清这一步自己登记的，不碰别的聊天同时在发的那一轮
+                started.pop(key, None)
+            if getattr(self, "_opening_sessions", {}).get(scope) is settling:
+                self._opening_sessions.pop(scope, None)
+            settling.set()
 
     # ---------- 会话里的审批卡（FC-06 / FC-13，§5.3） ----------
     #

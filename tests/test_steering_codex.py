@@ -64,6 +64,32 @@ def wait_live(ad):
 
 
 class CodexSteerTest(unittest.TestCase):
+    def test_first_turn_is_live_before_start_returns(self):
+        runner = FakeAppServerRunner(1.5)
+        control = adapter(runner)
+        ready = threading.Event()
+        ids = []
+        results = []
+        def started(sid):
+            ids.append(sid)
+            ready.set()
+
+        worker = threading.Thread(target=lambda: results.append(control.start(
+            tempfile.gettempdir(), '原任务', mode='readonly', on_ready=started)))
+        worker.start()
+        self.assertTrue(ready.wait(3))
+        self.assertEqual(ids, [TID])
+        self.assertTrue(control.steer(TID, '方向一').ok)
+        self.assertTrue(control.steer(TID, '方向二').ok)
+        worker.join(5)
+        self.assertEqual(results[0].session_id, TID)
+        self.assertEqual(results[0].text, '回：方向二')
+        requests = runner.log()
+        self.assertEqual([entry['method'] for entry in requests if entry['method'].startswith('turn/')],
+                         ['turn/start', 'turn/steer', 'turn/steer'])
+        self.assertEqual(next(entry['params']['sandbox'] for entry in requests
+                              if entry['method'] == 'thread/start'), 'read-only')
+
     def test_plain_turn_returns_reply(self):
         runner = FakeAppServerRunner(0.1)
         res = adapter(runner).send(TID, "只回复 OK", timeout=20, mode="write")
