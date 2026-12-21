@@ -885,6 +885,10 @@ class Relay:
             return self._send_locked(sid, text, float(timeout or DEFAULT_TIMEOUT),
                                      float(delivery_timeout or DEFAULT_DELIVERY_TIMEOUT))
         except Exception as exc:  # 绝不抛给上层
+            if self._handed(sid, text):
+                # 已经交给信使了才出的错（多半是等回复时读坏了）：不能当「没送到」，再发一遍就是让它做两次
+                logger.warning("relay 发送 交出后出错 sid=%s %s", sid[:8], type(exc).__name__)
+                return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
             return ActionResult(False, friendly_error(exc, log_as=f"relay 发送失败 sid={sid}"), sid)
         finally:
             lock.release()
@@ -933,7 +937,11 @@ class Relay:
         if isinstance(delivered, ActionResult):
             return delivered
         path, offset = delivered
-        reply = self._wait_reply(path, offset, deadline)
+        try:
+            reply = self._wait_reply(path, offset, deadline)
+        except Exception as exc:  # noqa: BLE001 —— 话已经落地了，读回复出错 ≠ 没送到
+            logger.warning("relay 等回复出错 sid=%s %s", sid[:8], type(exc).__name__)
+            return ActionResult(False, TEXT_NO_CONFIRM, sid, uncertain=True)
         if reply is None:
             return ActionResult(False, TEXT_TIMEOUT, sid, delivered=True)
         self._remember(sid, text, delivered=True, replied=True)
