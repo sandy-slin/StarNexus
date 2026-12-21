@@ -28,6 +28,10 @@ GROUP_CLEANUP_FAILURES = []
 CREATED_TEST_GROUPS = {}
 EXPECTED_NAMES = set()
 PENDING_GROUPS_PATH = os.path.join(HOME, "test-groups-pending.json")
+# 客户端验收（Computer Use）要看的那个群：建群、插话后把群留着，等人复核完再收尾。
+# 复核完执行 `touch` 这个文件（或等超时），用例才往下走；群照旧在 test_group_scope() 里解散。
+HOLD_MARKER = os.path.join(HOME, "steer-hold.done")
+HOLD_TIMEOUT_SEC = 900
 
 
 def lark(*args: str) -> dict:
@@ -843,6 +847,46 @@ def case_steer_codex(dm: str) -> tuple:
     return True, f"插进同一轮，跑了 {lines} 次后改做新指令"
 
 
+def case_steer_hold(dm: str) -> tuple:
+    """客户端验收用：Claude 会话群里插话后把群留着，等 Computer Use 复核完再收尾。
+
+    和 steer_claude 同一个动作，区别只是不立刻收尾：打印群 ID 后等 `HOLD_MARKER` 出现
+    （复核完 `touch` 它）或超时。群仍然登记在本轮，结束时由 test_group_scope() 解散。
+    不进默认全量回归（会停下来等人），要单独点名跑。
+    """
+    tag = time.strftime("%H%M%S")
+    name = "lr-hold-" + tag
+    try:
+        os.remove(HOLD_MARKER)
+    except FileNotFoundError:
+        pass
+    chat, why = _new_session(dm, "claude", name, "回归测试，只回复 LR-START")
+    if not chat or not wait_bot(chat, "LR-START", timeout=240):
+        return False, why or "首句没回"
+    send(chat, f"用 Bash 工具依次执行 10 次 `sleep 6 && date >> steer.txt`，每次单独调用一次工具，"
+               f"全部做完后回复 LR-HOLDORIG-{tag}")
+    time.sleep(25)
+    send(chat, f"改主意了：立即停止剩下的 sleep，不要再调用任何工具，只回复 LR-HOLDSTEER-{tag}")
+    if not wait_bot(chat, "已插进正在跑的这一轮", timeout=30):
+        return False, "没看到「已插进正在跑的这一轮」回执"
+    if not wait_bot(chat, f"LR-HOLDSTEER-{tag}", timeout=180):
+        return False, "插话后没回 LR-HOLDSTEER"
+    print(f"HOLD chat={chat} 群名={group_name(chat)}", flush=True)
+    print(f"HOLD 复核完执行：touch {HOLD_MARKER}（或等 {HOLD_TIMEOUT_SEC // 60} 分钟超时）", flush=True)
+    end = time.time() + HOLD_TIMEOUT_SEC
+    while time.time() < end and not os.path.exists(HOLD_MARKER):
+        time.sleep(5)
+    timed_out = not os.path.exists(HOLD_MARKER)
+    try:
+        os.remove(HOLD_MARKER)
+    except FileNotFoundError:
+        pass
+    why = _steer_texts_ok(bot_texts(chat, 30), f"LR-HOLDORIG-{tag}")
+    if why:
+        return False, why
+    return True, f"群留着复核（{'超时' if timed_out else '已复核'}）：{group_name(chat)}"
+
+
 def case_trusted_script(dm: str) -> tuple:
     """1.9.1：全授权 Claude 会话里 `python3 -c` 读 JSON、`$R/$f` 接口路径不弹审批卡；有删除动作的脚本照旧出卡。"""
     name = "lr-tscript-" + time.strftime("%H%M%S")
@@ -1001,6 +1045,9 @@ CASES = {
     "trusted_script": case_trusted_script,
 }
 
+# 要停下来等人复核的用例：只按名字点名跑，默认全量回归不带上。
+HOLD_CASES = {"steer_hold": case_steer_hold}
+
 
 def case_group_probe(dm):
     verified_owner()
@@ -1022,11 +1069,15 @@ def main(argv: list) -> int:
     if not dm.startswith("oc_"):
         print("先设置 SN_DM_CHAT（林森和 Her remote · Pro 的私聊 chat_id）")
         return 2
-    if any(key not in CASES and key != 'group_probe' for key in argv):
+    if any(key not in CASES and key not in HOLD_CASES and key != 'group_probe' for key in argv):
         return 2
     with open(PENDING_GROUPS_PATH + '.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return run_cases(dm, argv or list(CASES))
+
+
+def _case(key):
+    return HOLD_CASES[key] if key in HOLD_CASES else CASES[key]
 
 
 def run_cases(dm, names):
@@ -1043,7 +1094,7 @@ def run_cases(dm, names):
     for key in runs:
         try:
             with test_group_scope():
-                ok, note = (case_group_probe if key == 'group_probe' else CASES[key])(dm)
+                ok, note = (case_group_probe if key == 'group_probe' else _case(key))(dm)
         except Exception as exc:  # noqa: BLE001
             ok, note = False, f"异常：{exc}"
         if GROUP_CLEANUP_FAILURES or pending_test_groups():
