@@ -89,6 +89,21 @@ _CARD_TOASTS = {
     "": "这个按钮用不了了，重新发一次你的要求就行",
 }
 
+
+def _paused_guidance(reason: str, *, subject: str = "会话") -> str:
+    """暂停时给出可复制的五种后续动作，避免用户只能猜 `/resume` 的含义。"""
+    return (
+        f"⏸ 这个{subject}已暂停：{reason}\n\n"
+        "后面可以直接复制发送：\n"
+        "1. 继续当前目标：接着上次进度做，不改变目标。\n"
+        "2. 调整当前目标：保留已完成工作，改为先做……\n"
+        "3. 暂停当前目标：保留现有进度和证据，不再继续执行。\n"
+        "4. 只汇报状态：汇总已完成、进行中、阻塞、下一步和需要我关注的事项。\n"
+        "5. 取消当前目标：不再继续执行，但保留代码、测试结果和记录。\n\n"
+        "当前会话暂停可点「继续」或发送 `/resume`；如果是 Codex/CEO 目标被标记为 blocked，"
+        "请用第 1 或第 2 条明确说明要先处理的阻塞，不要只发 `/resume`。"
+    )
+
 # 看门狗：多久没收到任何飞书事件就认为连接死了并自杀等人拉起。
 # lark-oapi issue #169（未修）：重连路径里 `requests.post` 没设超时且全程持锁 ⇒
 # 半开连接下永久阻塞，**进程还活着、不报错、日志直接断掉**（有人实测失联 3 天 13 小时）。
@@ -1680,7 +1695,7 @@ class Bridge(CeoUIMixin):
 
             self._say_with_buttons(
                 chat_id,
-                f"⏸ 这个会话已暂停：{self._paused[scope]}\n确认没问题的话点「继续」。",
+                _paused_guidance(self._paused[scope]),
                 [do_button("resume", primary=True), do_button("new")],
             )
             return
@@ -4050,7 +4065,7 @@ class Bridge(CeoUIMixin):
             logger.info("对话模式 拒收：会话已暂停 tool=%s 会话=%s", target.tool, str(target.id)[:8])
             from .fleet.actions import do_button
 
-            self._say_with_buttons(chat_id, f"⏸ 这个对话已暂停：{self._paused[scope]}\n确认没问题的话点「继续」。",
+            self._say_with_buttons(chat_id, _paused_guidance(self._paused[scope], subject="对话"),
                                    [do_button("resume", primary=True), do_button("quit")])
             return True
         policy = self._session_policy(target.tool, target.id)
@@ -5869,7 +5884,7 @@ class Bridge(CeoUIMixin):
         if scope in getattr(self, "_paused", {}):
             if out is not None:
                 out["error"] = "这个聊天已暂停，先点「继续」"
-            self._say_with_buttons(chat_id, f"⏸ 这个对话已暂停：{self._paused[scope]}\n确认没问题的话点「继续」。",
+            self._say_with_buttons(chat_id, _paused_guidance(self._paused[scope], subject="对话"),
                                    [_do_button("resume", primary=True), _do_button("newcancel")])
             return True
         policy = self.policy
