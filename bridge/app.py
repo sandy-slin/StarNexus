@@ -4115,6 +4115,11 @@ class Bridge(CeoUIMixin):
         wait_stop = asyncio.Event()
         wait_task = asyncio.create_task(wait_card.run(wait_stop))
         result = None
+        pending_key = self._pending_reply_key(scope, target.tool, target.id)
+        self._pending_reply_store().put(
+            pending_key, scope=scope, chat_id=chat_id, tool=target.tool, sid=target.id,
+            started_at=time.time(), text=text[:200],
+        )
         try:
             if str(scope).startswith("group:"):
                 keeper = getattr(self, "status_cards", None)
@@ -4139,6 +4144,8 @@ class Bridge(CeoUIMixin):
                 **({'on_delivery': accepted} if target.tool == 'codex' else {}),
             )
         finally:
+            if result is not None and (result.ok or not result.delivered):
+                self._pending_reply_store().pop(pending_key)
             inflight.pop(scope, None)
             if (target.tool, target.id) not in inflight.values():
                 self.__dict__.get("_fleet_started_at", {}).pop((target.tool, target.id), None)
@@ -7568,6 +7575,11 @@ class Bridge(CeoUIMixin):
 
     def _status_cards_tick(self) -> None:
         """后台每拍：所有开着的会话群的状态卡跟着会话状态更新（内容没变不发请求）。"""
+        # 原等待任务超时或服务重启后，外部 Codex 仍可能稍后完成；补回最终答案。
+        try:
+            self._recover_pending_replies()
+        except Exception:  # noqa: BLE001 —— 回传补偿不能影响状态卡
+            logger.exception("待回传答案扫描失败")
         binds = getattr(self, "chat_binds", None)
         if getattr(self, "status_cards", None) is None or binds is None:
             return
@@ -8371,6 +8383,51 @@ class Bridge(CeoUIMixin):
             self._inflight = store
         return store
 
+    def _pending_reply_store(self):
+        """外部 Codex/Claude 轮次的待回传记录；服务重启后补贴最终答案。"""
+        store = getattr(self, "_pending_replies", None)
+        if store is None:
+            from .fleet.pending_reply import FILE_NAME, PendingReplies
+
+            config_path = getattr(getattr(self, "settings", None), "config_path", "") or ""
+            directory = os.path.dirname(config_path)
+            store = PendingReplies(os.path.join(directory, FILE_NAME) if directory else "")
+            self._pending_replies = store
+        return store
+
+    def _pending_reply_key(self, scope: str, tool: str, sid: str) -> str:
+        return f"{scope}|{tool}|{sid}"
+
+    def _recover_pending_replies(self) -> None:
+        """重启后补发已产生、但原等待 task 已丢失的最终回复。"""
+        store = self._pending_reply_store()
+        control = getattr(self, "fleet", None)
+        if control is None:
+            return
+        for row in store.all():
+            chat_id = str(row.get("chat_id") or "")
+            tool, sid = str(row.get("tool") or ""), str(row.get("sid") or "")
+            if not chat_id or not tool or not sid:
+                continue
+            if (tool, sid) in getattr(self, "_fleet_inflight", {}).values():
+                continue
+            try:
+                _session, messages, _note = control.detail(tool, sid, 20)
+                started = float(row.get("started_at") or 0)
+                reply = next((m.text for m in reversed(messages or ())
+                              if getattr(m, "role", "") == "assistant"
+                              and float(getattr(m, "at", 0) or 0) >= started), "")
+                if not reply:
+                    continue
+                from .reply import normalize as _md_normalize
+
+                self._say(chat_id, f"🖥 {tool.title()}「{sid[:8]}」 回复：\n\n"
+                                  f"{_md_normalize(reply)}\n\n这是服务重启后补回的最终回复。")
+                store.pop(str(row.get("key") or self._pending_reply_key(row.get("scope", ""), tool, sid)))
+                logger.info("重启后补回外部会话回复 tool=%s 会话=%s", tool, sid[:8])
+            except Exception:  # noqa: BLE001 —— 补回失败留到下一次启动
+                logger.exception("重启后补回外部会话回复失败 tool=%s 会话=%s", tool, sid[:8])
+
     def _inflight_begin(self, scope: str, chat_id: str, session, text: str, resume, restart):
         """开跑写一条。失败只记日志、返回 None（续不了而已，这一轮照跑）。"""
         try:
@@ -8440,6 +8497,7 @@ class Bridge(CeoUIMixin):
                                RESUMING_NOTE, head_of, plan)
 
         store = self._inflight_store()
+        await asyncio.to_thread(self._recover_pending_replies)
         try:
             leftovers = store.leftovers()
         except Exception:  # noqa: BLE001
