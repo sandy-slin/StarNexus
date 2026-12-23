@@ -69,8 +69,6 @@ GROUP_PREFIX_SN = "SN"
 PROJECT_NAME_CHARS = 16
 # 重名时加的短 id 长度。会话 id 是 uuid，前 6 位足够分开同名的两个会话。
 SHORT_ID_CHARS = 6
-# 记这么多条就够了（一个人手机上不会有几百个群）。超了清最旧的，别让文件无限长。
-MAX_ENTRIES = 200
 _ID_MAX = 128
 _CHAT_ID_MAX = 128
 
@@ -341,7 +339,6 @@ class ChatBinds:
                     self._by_chat[old] = _replace(value, on=False)
                     displaced.append(old)
             self._by_chat[chat_id] = bound
-            self._prune_locked()
         self._save()
         self.last_displaced = tuple(displaced)
         return bound
@@ -399,14 +396,6 @@ class ChatBinds:
         if existed:
             self._save()
         return existed
-
-    def _prune_locked(self) -> None:
-        if len(self._by_chat) <= MAX_ENTRIES:
-            return
-        for chat_id in sorted(self._by_chat, key=lambda c: self._by_chat[c].created_at)[
-            : len(self._by_chat) - MAX_ENTRIES
-        ]:
-            self._by_chat.pop(chat_id, None)
 
 
 def _usable_chat_id(chat_id: Any) -> bool:

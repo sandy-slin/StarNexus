@@ -62,8 +62,16 @@ def bot_texts(chat: str, n: int = 20) -> list:
 
 
 def group_name(chat: str) -> str:
-    d = lark("im", "chats", "get", "--params", json.dumps({"chat_id": chat}))
-    return str((d.get("data") or {}).get("name") or "")
+    for delay in (0, 2, 5, 10):
+        if delay:
+            time.sleep(delay)
+        response = group_info(chat)
+        name = (response.get("data") or {}).get("name")
+        if dissolved(response):
+            return ""
+        if response.get("ok") and name:
+            return str(name)
+    return ""
 
 
 def group_info(chat: str) -> dict:

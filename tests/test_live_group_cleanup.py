@@ -26,6 +26,12 @@ class LiveGroupCleanupTest(unittest.TestCase):
         live.register_test_group(self.chat, self.name)
         self.assertEqual(live.pending_test_groups(), {self.chat: self.name})
 
+    def test_group_name_waits_for_feishu_without_masking_a_mismatch(self):
+        replies = [{"ok": False}, {"ok": True, "data": {}}, {"ok": True, "data": {"name": "different"}}]
+        with patch.object(live, 'group_info', side_effect=replies), patch.object(live.time, 'sleep') as wait:
+            self.assertEqual(live.group_name(self.chat), 'different')
+            self.assertEqual(wait.call_count, 2)
+
     def test_group_created_after_slow_first_turn_is_still_collected(self):
         live.EXPECTED_NAMES.add(self.name)
         with patch.object(live, 'service_config', return_value={'agent': {'turn_timeout_sec': 900}}), \
