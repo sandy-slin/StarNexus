@@ -224,7 +224,9 @@ def binds() -> dict:
         return json.load(fh).get("binds") or {}
 
 
-def wait_new_group(before: set, timeout: float = 360) -> str:
+def wait_new_group(before: set, timeout: float | None = None) -> str:
+    if timeout is None:
+        timeout = max(360, int(service_config().get('agent', {}).get('turn_timeout_sec', 900)) + 90)
     end = time.time() + timeout
     while time.time() < end:
         discover_groups(before)
@@ -255,7 +257,7 @@ def _new_session(dm: str, tool: str, name: str, first: str) -> tuple:
     if not send(dm, first):
         return "", "发第一句话失败"
     chat = wait_new_group(before)
-    return (chat, "") if chat else ("", "6 分钟内没建群")
+    return (chat, "") if chat else ("", "首轮超时及建群缓冲期内未找到测试群")
 
 
 def case_ns_claude(dm: str) -> tuple:
@@ -369,7 +371,7 @@ def _new_session_args(dm: str, tool: str, name: str, extra: str, first: str) -> 
     if not send(dm, first):
         return "", "发第一句话失败"
     chat = wait_new_group(before)
-    return (chat, "") if chat else ("", "6 分钟内没建群")
+    return (chat, "") if chat else ("", "首轮超时及建群缓冲期内未找到测试群")
 
 
 def case_model_effort(dm: str) -> tuple:
@@ -689,7 +691,7 @@ def case_ns_one_line(dm: str) -> tuple:
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
     if not chat:
-        return False, "6 分钟内没建群"
+        return False, "首轮超时及建群缓冲期内未找到测试群"
     gname = group_name(chat)
     if not gname.startswith("SN·Codex·"):
         return False, f"群名不对：{gname}"
@@ -727,7 +729,7 @@ def case_session_perm(dm: str) -> tuple:
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
     if not chat:
-        return False, "6 分钟内没建群"
+        return False, "首轮超时及建群缓冲期内未找到测试群"
     if not wait_bot(chat, "LR-PERM-A", timeout=240):
         return False, "群里没等到 LR-PERM-A"
     if not os.path.exists(os.path.join(path, "a.txt")):

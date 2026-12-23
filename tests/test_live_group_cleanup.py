@@ -26,6 +26,14 @@ class LiveGroupCleanupTest(unittest.TestCase):
         live.register_test_group(self.chat, self.name)
         self.assertEqual(live.pending_test_groups(), {self.chat: self.name})
 
+    def test_group_created_after_slow_first_turn_is_still_collected(self):
+        live.EXPECTED_NAMES.add(self.name)
+        with patch.object(live, 'service_config', return_value={'agent': {'turn_timeout_sec': 900}}), \
+                patch.object(live, 'binds', side_effect=[{}, {self.chat: {'name': self.name}}]), \
+                patch.object(live.time, 'sleep'), patch.object(live.time, 'time', side_effect=[0, 1, 565]):
+            self.assertEqual(live.wait_new_group(set()), self.chat)
+        self.assertEqual(live.pending_test_groups(), {self.chat: self.name})
+
     def test_malformed_pending_file_fails_closed(self):
         for value in ('{', '["oc_test"]', '{"oc_invalid":"other"}'):
             self.path.write_text(value)
