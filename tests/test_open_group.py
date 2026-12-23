@@ -32,6 +32,21 @@ class SlowClient:
 
 
 class EnsureTwiceTest(unittest.TestCase):
+    def test_new_groups_never_evict_older_bound_or_disabled_sessions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "binds.json")
+            original = {f"oc_{index:032x}": dict(tool="codex", id=f"old-{index}", name="original",
+                                                 on=index != 1, created_at=index) for index in range(200)}
+            with open(path, "w") as stream:
+                json.dump({"binds": original}, stream)
+            bindings = ChatBinds(path)
+            bindings.bind("oc_" + "f" * 32, "claude", "new", "new group")
+            restored = ChatBinds(path)
+            self.assertEqual(len(restored.all()), 201)
+            for chat_id, entry in original.items():
+                bound = restored.of_chat(chat_id)
+                self.assertEqual((bound.id, bound.on), (entry['id'], entry['on']))
+
     def test_double_click_creates_one_group(self):
         binds = ChatBinds(os.path.join(tempfile.mkdtemp(), "b.json"))
         client = SlowClient()
