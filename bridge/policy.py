@@ -19,7 +19,7 @@ import logging
 import os
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 logger = logging.getLogger("feishu-bridge.policy")
 
@@ -168,6 +168,11 @@ class Policy:
     # 本机允许的最松档位（来自 config.toml 的 mode）。聊天里切档不能超过它。
     # 不传时等于 mode —— 老代码构造出来的 Policy 行为完全不变（切不动档）。
     ceiling_mode: str = ""
+    full_access: bool = False
+
+    @property
+    def bypass_approvals(self) -> bool:
+        return self.full_access is True and self.mode == self.ceiling_mode == "trusted"
 
     def __post_init__(self) -> None:
         if not self.ceiling_mode:
@@ -204,27 +209,13 @@ class Policy:
         target = clamp_mode(requested, self.ceiling_mode)
         if target == self.mode:
             return self
-        return Policy(
-            mode=target,
-            workspaces=self.workspaces,
-            default_workspace=self.default_workspace,
-            model=self.model,
-            turn_timeout_sec=self.turn_timeout_sec,
-            ceiling_mode=self.ceiling_mode,
-        )
+        return replace(self, mode=target)
 
     def with_model(self, name: str) -> "Policy":
         """换模型，返回新的 Policy。不认识的名字原样返回自己（调用方负责报错）。"""
         if not known_model(name) or name == self.model:
             return self
-        return Policy(
-            mode=self.mode,
-            workspaces=self.workspaces,
-            default_workspace=self.default_workspace,
-            model=name,
-            turn_timeout_sec=self.turn_timeout_sec,
-            ceiling_mode=self.ceiling_mode,
-        )
+        return replace(self, model=name)
 
     def can_switch_mode(self) -> bool:
         """这台机器有没有第二个档位可切。只有一档时菜单里就不该出现「权限」。"""
@@ -358,6 +349,8 @@ class Policy:
                 "可改文件：能改项目里的文件，每次动手前先问你一下。"
                 "删家目录永远不做；推代码、读凭据、提权会先弹卡问你"
             )
+        if self.bypass_approvals:
+            return "全授权（Full Access）：StarNexus 不逐项审批，包括推送代码、项目外写入和读凭据。禁止删除根目录或整个家目录。"
         return (
             "全授权：项目里的事不问就做。要动项目以外的东西还会先问你；"
             "删家目录永远不做；推代码、读凭据、提权会先弹卡问你"

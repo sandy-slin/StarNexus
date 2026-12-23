@@ -37,7 +37,7 @@ class HookSteerTest(unittest.TestCase):
                  "session_id": "s1"}
         out = subprocess.run([sys.executable, self.hook], input=json.dumps(event), text=True,
                              capture_output=True, timeout=20,
-                             env=dict(os.environ, CARHER_APPROVAL_DIR=self.dir))
+                             env=dict(os.environ, CARHER_APPROVAL_DIR=self.dir, CARHER_HOOK_FLAVOR=""))
         self.assertEqual(out.returncode, 0, out.stderr)
         if not out.stdout.strip():
             return "", ""

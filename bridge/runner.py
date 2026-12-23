@@ -54,6 +54,8 @@ def _context_for(workspace: str, policy) -> str:
     """
     allowed = "、".join(policy.workspaces) if policy.workspaces else workspace
     lines = [_BRIDGE_CONTEXT]
+    if getattr(policy, "bypass_approvals", False):
+        return f"{_BRIDGE_CONTEXT} 你现在在 {workspace}。{policy.describe()}"
     lines.append(
         f"你现在在 {workspace}。你只能读写这些目录里的东西：{allowed}。"
         "这是刻意的限制，不是配置错误 —— 范围外的路径不要去试，"

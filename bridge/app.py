@@ -742,6 +742,7 @@ class Settings:
             model=agent.get("model", "claude-sonnet-5-5"),
             turn_timeout_sec=int(agent.get("turn_timeout_sec", 900)),
             ceiling_mode=ceiling,
+            full_access=agent.get("full_access") is True and start == "trusted" and ceiling == "trusted",
         )
 
         return cls(
@@ -917,6 +918,10 @@ class Bridge(CeoUIMixin):
             self.chat_binds = ChatBinds(os.path.join(home, "chat_binds.json"))
         except Exception:  # noqa: BLE001
             logger.exception("群绑定没起来，群里的消息按平常处理")
+        if self.chat_binds and self.session_perms and getattr(settings.policy, "full_access", False):
+            count = self.session_perms.adopt_full_access(
+                (bound.tool, bound.id) for bound in self.chat_binds.all() if bound.on)
+            logger.info("Full Access 已开启，首次迁移绑定会话 %d 个", count)
         # 建群那一下要调的飞书接口。**默认没有** —— 机器人现在还没有建群权限
         # （实测 `POST /open-apis/im/v1/chats` ⇒ 99991672），要用户在后台开 scope 再发版本。
         # 上线那条路把一个 `chatbind.GroupClient` 赋到这里就能用；为 None 时点会话还是老样子
@@ -1713,7 +1718,7 @@ class Bridge(CeoUIMixin):
         if decision.verdict is Verdict.DENY:
             self._say(chat_id, f"⛔️ {decision.reason}")
             return
-        if decision.verdict is Verdict.ASK:
+        if decision.verdict is Verdict.ASK and not getattr(policy, "bypass_approvals", False):
             # 不在这里拦 —— 放它跑，让审批钩子在**真正要动手的那一刻**挡下来，
             # 然后我们发卡片。这样卡片上写的是具体那条命令，而不是我们从
             # 自然语言猜的意图。
@@ -1798,7 +1803,8 @@ class Bridge(CeoUIMixin):
         try:
             # 按 mode 设全授权开关（钩子读这个文件决定要不要弹卡片）。
             # 每轮都设一次：用户切了档要立刻生效。
-            self.gate.set_trusted(scope, policy.mode == "trusted")
+            self.gate.set_trusted(scope, policy.mode == "trusted",
+                                  full_access=getattr(policy, "bypass_approvals", False))
             # 钩子要靠这份清单判"命令里的路径有没有伸出工作目录"。
             # 工具作用域管不到 Bash（实测 `cat <目录外文件>` 照样读到）。
             self.gate.write_workspaces(scope, policy.workspaces)
@@ -3760,7 +3766,7 @@ class Bridge(CeoUIMixin):
         else:
             gate.clear(scope)
         trusted = policy.mode == "trusted"
-        gate.set_trusted(scope, trusted)
+        gate.set_trusted(scope, trusted, full_access=getattr(policy, "bypass_approvals", False))
         project = "" if trusted else (os.path.realpath(os.path.expanduser(cwd)) if cwd else "")
         gate.write_workspaces(scope, (project,) if project and os.path.isdir(project) else policy.workspaces)
         return gate.dir_for(scope)
@@ -4068,6 +4074,7 @@ class Bridge(CeoUIMixin):
             self._say_with_buttons(chat_id, _paused_guidance(self._paused[scope], subject="对话"),
                                    [do_button("resume", primary=True), do_button("quit")])
             return True
+        self._adopt_session(target.tool, target.id)
         policy = self._session_policy(target.tool, target.id)
         reviewer = getattr(self, "reviewer", None)
         if reviewer is not None:
@@ -4624,6 +4631,7 @@ class Bridge(CeoUIMixin):
 
         bound = result.bound
         group_scope = bound.scope
+        self._adopt_session(tool, sid)
         # 借鉴官方 20261123 第 37 轮：新建 / 复用的会话群绑上快捷工具栏（toolkit 内部丢后台、
         # 不阻塞、不抛；起不来不影响建群）。1.14.0 起 Codex、opencode 群也绑。
         from .fleet.toolkit import TOOLBAR_TOOLS as _toolbar_tools
@@ -4770,9 +4778,11 @@ class Bridge(CeoUIMixin):
             if (bound.tool, bound.id) == (tool, sid):
                 if not bound.on:
                     binds.turn_on(group_chat)
+                    self._adopt_session(tool, sid)
                     logger.info("群绑定 重新接上 tool=%s 会话=%s", tool, sid[:8])
                 return
-            binds.bind(group_chat, tool, sid, bound.name)
+            if binds.bind(group_chat, tool, sid, bound.name):
+                self._adopt_session(tool, sid)
             logger.info("群绑定 改绑 tool=%s 会话=%s", tool, sid[:8])
             renamed = self._group_rename_after_rebind(group_chat, tool, sid)
             # 🔴 这个会话原来绑在别的群上 ⇒ 那些群现在不转发了，**必须当场说清**并清掉
@@ -5246,7 +5256,7 @@ class Bridge(CeoUIMixin):
             return [(label, path) for path, label in self._ceo_projects()]
 
         def approval_dir(tool: str, key: str) -> str:
-            return self._fleet_approval_dir(tool, key, self.policy) if tool in ("claude", "codex") else ""
+            return self._fleet_approval_dir(tool, key, _full_access(self.policy)) if tool in ("claude", "codex") else ""
 
         # 专职岗位（docs/product/chairman-prd.md）：定义随代码在 bridge/roles/，记忆在运行目录 roles/。
         # 加载不上 ⇒ roster 为空，CEO 照原型方式派活。
@@ -5790,7 +5800,7 @@ class Bridge(CeoUIMixin):
         from .fleet.newsession import model_hint, permission_line
         from .fleet.scan import TOOL_LABELS
 
-        policy = self.policy
+        policy = _full_access(self.policy)
         carried = self._newsession_models().pop(scope, None)
         if carried and carried[0] == tool:
             model = model or carried[1]
@@ -5894,7 +5904,7 @@ class Bridge(CeoUIMixin):
             self._say_with_buttons(chat_id, _paused_guidance(self._paused[scope], subject="对话"),
                                    [_do_button("resume", primary=True), _do_button("newcancel")])
             return True
-        policy = self.policy
+        policy = _full_access(self.policy)
         reviewer = getattr(self, "reviewer", None)
         if reviewer is not None:
             decision = reviewer.review_request(ReviewContext(text=text, source="human", mode=policy.mode))
@@ -5905,8 +5915,6 @@ class Bridge(CeoUIMixin):
                 return True
         tool, cwd = armed["tool"], armed["cwd"]
         started_mono = time.monotonic()
-        # 1.3.0：飞书上开的会话一律「全部授权」（仍被本机上限压住）
-        policy = _full_access(policy)
         state.disarm(scope)
         label = TOOL_LABELS.get(tool, tool)
         if tool == "claude":
@@ -5994,7 +6002,7 @@ class Bridge(CeoUIMixin):
             clicker = scope[3:] if scope.startswith("dm:") else ""
             perms = getattr(self, "session_perms", None)
             if perms is not None:
-                perms.mark_feishu(tool, result.session_id)
+                perms.mark_feishu(tool, result.session_id, full_access=getattr(policy, "bypass_approvals", False))
             mp = getattr(self, "model_prefs", None)
             model_warn = ""
             if mp is not None and (armed.get("model") or armed.get("effort")):
@@ -6873,9 +6881,14 @@ class Bridge(CeoUIMixin):
 
         from .fleet.sessperm import EXPLAIN as _perm_explain
 
-        key = getattr(self._session_policy(tool, sid), "mode", "trusted")
+        policy = self._session_policy(tool, sid)
+        key = getattr(policy, "mode", "trusted")
         mode = _perm_labels.get(key, "全部授权")
         why = _perm_explain.get(key, "")
+        if tool in ("codex", "claude") and getattr(sess, "owner", "") in ("app", "terminal"):
+            return f"· 当前由电脑客户端执行，沿用它的权限；StarNexus 后台接管后使用「{mode}」。\n"
+        if getattr(policy, "bypass_approvals", False):
+            why = "Full Access，StarNexus 不逐项审批"
         tail = f"（{why}）" if why else ""
         if tool != "codex" and sess is not None and self._runs_in_background(sess):
             return f"· 电脑上这个会话现在关着，会在后台接着跑，权限：**{mode}**{tail}\n"
@@ -7681,6 +7694,11 @@ class Bridge(CeoUIMixin):
 
     # ---------- 每个会话自己的权限（1.3.0，fleet/sessperm.py） ----------
 
+    def _adopt_session(self, tool: str, sid: str) -> None:
+        perms = getattr(self, "session_perms", None)
+        if perms is not None and getattr(self.policy, "full_access", False):
+            perms.adopt_full_access([(tool, sid)])
+
     def _session_policy(self, tool: str, sid: str):
         """这个会话这一轮用的 Policy：会话自己选过档位就用它（仍被本机上限压住），没选过跟随全局。"""
         policy = self.policy
@@ -7720,6 +7738,8 @@ class Bridge(CeoUIMixin):
         from .fleet import sessperm
 
         perms = getattr(self, "session_perms", None)
+        if getattr(self._session_policy(tool, sid), "bypass_approvals", False):
+            return
         if perms is not None and perms.from_feishu(tool, sid):
             logger.info("会话权限 飞书新开 全部授权 tool=%s 会话=%s", tool, str(sid)[:8])
             return
@@ -7755,6 +7775,7 @@ class Bridge(CeoUIMixin):
         perms = getattr(self, "session_perms", None)
         if perms is None:
             return "⚠️ 会话权限记录没起来，这次没切成。"
+        self._adopt_session(bound.tool, bound.id)
         saved = perms.set(bound.tool, bound.id, target)
         applied = self._session_policy(bound.tool, bound.id).mode
         logger.info("会话权限 切换 tool=%s 会话=%s 要=%s 实际=%s", bound.tool, str(bound.id)[:8], target, applied)

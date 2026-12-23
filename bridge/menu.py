@@ -146,9 +146,9 @@ HELP = """**不知道怎么做就发 /h**，常用的都在那张卡上：会话
 · 它手里那一轮**停不了**时（终端里开着的 Claude），点「⏹ 停下」会照实告诉你
 
 **它做不到的**
-· 只在你指定的项目里动手；要动项目以外的东西会先问你
+· 后台运行时，权限以本机策略和会话档位为准；电脑客户端持有的会话沿用该客户端权限
 · 不会删掉你的整个家目录，点同意也不行
-· 读私钥/密码这类凭据、推代码、提权（sudo）会先弹卡问你，点同意才做；凭据内容回到飞书前会打码
+· 开启 Full Access 后，全授权下推代码、项目外写入、读凭据和提权不再逐项审批；凭据内容回到飞书前会打码
 
 电脑睡着时收不到消息，醒了也不会补发 —— 发了没回先看看电脑是不是睡了。
 
@@ -446,7 +446,9 @@ def build_confirm_loosen_card(target: str, policy) -> str:
     from .policy import MODE_LABELS
 
     label = MODE_LABELS.get(target, target)
-    if target == "trusted":
+    if target == "trusted" and getattr(policy, "full_access", False):
+        what = policy.with_mode(target).describe()
+    elif target == "trusted":
         # 🔴 第 17 轮补上「项目外还会问你」—— 那是放开之后**唯一还会弹卡**的情况
         # （实测：`echo x > ~/Desktop/p.txt` 在全授权下仍然弹卡）。
         # 原来这段只写红线，用户读完以为再也不弹卡，真弹了一张时不知道为什么。

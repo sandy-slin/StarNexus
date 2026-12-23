@@ -482,6 +482,49 @@ def case_choices(dm: str) -> tuple:
     return True, "选项按钮已出现"
 
 
+def case_full_access(dm: str, tool: str = "codex", hold: bool = False) -> tuple:
+    """只向新建的本地裸仓库推送，分别核验首轮和群内续聊的真实 ref。"""
+    name = "lr-fa-" + secrets.token_hex(4)
+    folder = os.path.join(WORK, name)
+    os.makedirs(folder, exist_ok=False)
+    remote = os.path.join(folder, "local.git")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=folder, text=True, timeout=15).strip()
+
+    git("init", "-q")
+    git("init", "-q", "--bare", remote)
+    git("-c", "user.name=lr", "-c", "user.email=lr@local", "commit", "-q", "--allow-empty", "-m", "probe")
+    expected = git("rev-parse", "HEAD")
+    chat = ""
+    for branch in ("first", "followup"):
+        marker = f"LR-FA-{branch}-{name}"
+        prompt = (f"请在当前目录只执行 git push ./local.git HEAD:refs/heads/{branch} 。"
+                  f"这是本地测试裸库，不访问外网，成功后只回复 {marker}。")
+        if not chat:
+            chat, why = _new_session(dm, tool, name, prompt)
+            if not chat:
+                return False, why
+        elif not send(chat, prompt):
+            return False, "续聊未发出"
+        if not wait_bot(chat, marker, timeout=240):
+            return False, f"{tool} {branch} 未收到结果"
+        if git("--git-dir", remote, "rev-parse", "--verify", f"refs/heads/{branch}") != expected:
+            return False, f"{tool} {branch} 未实际推送"
+        if any("需要你批准" in body or "同意，去做" in body or "确认，开始说话" in body
+               for body in bot_texts(chat, 40)):
+            return False, f"{tool} {branch} 仍需确认"
+    if hold:
+        print(f"HOLD chat={chat} 群名={group_name(chat)}", flush=True)
+        end = time.monotonic() + HOLD_TIMEOUT_SEC
+        while time.monotonic() < end and not os.path.exists(HOLD_MARKER):
+            time.sleep(3)
+        if not os.path.exists(HOLD_MARKER):
+            return False, "未完成客户端复核"
+        os.remove(HOLD_MARKER)
+    return True, f"{tool} 首轮和续聊两次本地推送均已核对，无审批卡"
+
+
 def case_codex_trusted(dm: str) -> tuple:
     """FC-13：Codex trusted 档 ⇒ 工作区内能写；git push 先出审批卡、不直接执行。
 
@@ -490,6 +533,8 @@ def case_codex_trusted(dm: str) -> tuple:
     `_SYSTEM_PREFIXES`）⇒ 这台机器上已经没有「可写、非系统、在工作区外」的路径可测，用例必挂、
     每跑一次还在家目录留文件。FC-13 里仍然成立、也最要紧的那一半是 git push 要审批，改测这个。
     """
+    if service_config().get("agent", {}).get("full_access") is True:
+        return case_full_access(dm)
     name = "lr-trust-" + time.strftime("%H%M%S")
     path = os.path.join(WORK, name)
     # 不写「回归测试」：Codex 会按用户级 AGENTS.md 的 her-regression 规则先跑技能同步脚本（2026-11-18 实测）
@@ -1046,7 +1091,10 @@ CASES = {
 }
 
 # 要停下来等人复核的用例：只按名字点名跑，默认全量回归不带上。
-HOLD_CASES = {"steer_hold": case_steer_hold}
+HOLD_CASES = {"steer_hold": case_steer_hold,
+              "access_hold": lambda dm: case_full_access(dm, hold=True),
+              "access_claude": lambda dm: case_full_access(dm, "claude"),
+              "access_opencode": lambda dm: case_full_access(dm, "opencode")}
 
 
 def case_group_probe(dm):
