@@ -115,6 +115,29 @@ class HookRunTest(unittest.TestCase):
     def pending(self):
         return [n for n in os.listdir(self.dir) if n.endswith(".pending")]
 
+    def test_full_access_hook_keeps_steering_and_hard_denials(self):
+        gate = approval.ApprovalGate(self.dir)
+        self.dir = gate.dir_for("fleet:codex:test")
+        gate.set_trusted("fleet:codex:test", True, full_access=True)
+        for flavor, expected in (("codex", ""), ("", "allow")):
+            for tool, args in (("Bash", {"command": "git push origin main"}),
+                               ("Write", {"file_path": "/Users/Shared/example.txt"}),
+                               ("Bash", {"command": "sudo ls"})):
+                self.assertEqual(self.run_hook(tool, args, flavor)[0], expected)
+            self.assertEqual(self.run_hook("Bash", {"command": "rm -rf ~"}, flavor)[0], "deny")
+            self.assertTrue(approval.mark_steer(self.dir, "改方向"))
+            self.assertEqual(self.run_hook("Bash", {"command": "ls"}, flavor)[0], "deny")
+        self.assertFalse(self.pending())
+        gate.set_trusted("fleet:codex:test", False)
+        self.assertEqual(self.run_hook("Bash", {"command": "git push origin main"})[0], "defer")
+
+    def test_legacy_trusted_after_full_access_still_reviews(self):
+        gate = approval.ApprovalGate(self.dir)
+        self.dir = gate.dir_for("old")
+        gate.set_trusted("old", True, full_access=True)
+        gate.set_trusted("old", True)
+        self.assertEqual(self.run_hook("Bash", {"command": "git push origin main"}, "codex")[0], "deny")
+
     def test_claude_trusted_workspace_write_allowed(self):
         self.assertEqual(self.run_hook("Bash", {"command": "echo hi > a.txt"})[0], "allow")
 
@@ -235,7 +258,7 @@ class HookSystemPythonTest(unittest.TestCase):
                      "cwd": root, "session_id": "s1"}
             out = subprocess.run([self.SYSTEM_PY, hook], input=json.dumps(event), text=True,
                                  capture_output=True, timeout=20,
-                                 env=dict(os.environ, CARHER_APPROVAL_DIR=directory))
+                                 env=dict(os.environ, CARHER_APPROVAL_DIR=directory, CARHER_HOOK_FLAVOR=""))
             self.assertEqual(out.returncode, 0, out.stderr)
             got = json.loads(out.stdout)["hookSpecificOutput"]
             self.assertEqual(got["permissionDecision"], "defer")
@@ -263,6 +286,7 @@ class CodexGuardArgsTest(unittest.TestCase):
             env = {}
             args = self.make(hook.name)._sandbox_args("trusted", "/tmp/appr", env)
             self.assertIn('sandbox_mode="danger-full-access"', args)
+            self.assertIn('approval_policy="never"', args)
             self.assertIn("--dangerously-bypass-hook-trust", args)
             self.assertTrue(any(a.startswith("hooks.PreToolUse=") and hook.name in a for a in args))
             self.assertEqual(env["CARHER_HOOK_FLAVOR"], "codex")

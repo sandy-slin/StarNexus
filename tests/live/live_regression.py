@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 
 HOME = os.path.expanduser("~/.carher-feishu-agent")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -223,7 +224,9 @@ def binds() -> dict:
         return json.load(fh).get("binds") or {}
 
 
-def wait_new_group(before: set, timeout: float = 360) -> str:
+def wait_new_group(before: set, timeout: float | None = None) -> str:
+    if timeout is None:
+        timeout = max(360, int(service_config().get('agent', {}).get('turn_timeout_sec', 900)) + 90)
     end = time.time() + timeout
     while time.time() < end:
         discover_groups(before)
@@ -254,7 +257,7 @@ def _new_session(dm: str, tool: str, name: str, first: str) -> tuple:
     if not send(dm, first):
         return "", "发第一句话失败"
     chat = wait_new_group(before)
-    return (chat, "") if chat else ("", "6 分钟内没建群")
+    return (chat, "") if chat else ("", "首轮超时及建群缓冲期内未找到测试群")
 
 
 def case_ns_claude(dm: str) -> tuple:
@@ -368,7 +371,7 @@ def _new_session_args(dm: str, tool: str, name: str, extra: str, first: str) -> 
     if not send(dm, first):
         return "", "发第一句话失败"
     chat = wait_new_group(before)
-    return (chat, "") if chat else ("", "6 分钟内没建群")
+    return (chat, "") if chat else ("", "首轮超时及建群缓冲期内未找到测试群")
 
 
 def case_model_effort(dm: str) -> tuple:
@@ -482,6 +485,51 @@ def case_choices(dm: str) -> tuple:
     return True, "选项按钮已出现"
 
 
+def case_full_access(dm: str, tool: str = "codex", hold: bool = False) -> tuple:
+    """只向新建的本地裸仓库推送，分别核验首轮和群内续聊的真实 ref。"""
+    if hold and os.path.exists(HOLD_MARKER):
+        return False, "上轮复核标记仍在，不启动本轮复核"
+    name = "lr-fa-" + secrets.token_hex(4)
+    folder = os.path.join(WORK, name)
+    os.makedirs(folder, exist_ok=False)
+    remote = os.path.join(folder, "local.git")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=folder, text=True, timeout=15).strip()
+
+    git("init", "-q")
+    git("init", "-q", "--bare", remote)
+    git("-c", "user.name=lr", "-c", "user.email=lr@local", "commit", "-q", "--allow-empty", "-m", "probe")
+    expected = git("rev-parse", "HEAD")
+    chat = ""
+    for branch in ("first", "followup"):
+        marker = f"LR-FA-{branch}-{name}"
+        prompt = (f"请在当前目录只执行 git push ./local.git HEAD:refs/heads/{branch} 。"
+                  f"这是本地测试裸库，不访问外网，成功后只回复 {marker}。")
+        if not chat:
+            chat, why = _new_session(dm, tool, name, prompt)
+            if not chat:
+                return False, why
+        elif not send(chat, prompt):
+            return False, "续聊未发出"
+        if not wait_bot(chat, marker, timeout=240):
+            return False, f"{tool} {branch} 未收到结果"
+        if git("--git-dir", remote, "rev-parse", "--verify", f"refs/heads/{branch}") != expected:
+            return False, f"{tool} {branch} 未实际推送"
+        if any("需要你批准" in body or "同意，去做" in body or "确认，开始说话" in body
+               for body in bot_texts(chat, 40)):
+            return False, f"{tool} {branch} 仍需确认"
+    if hold:
+        print(f"HOLD chat={chat} 群名={group_name(chat)}", flush=True)
+        end = time.monotonic() + HOLD_TIMEOUT_SEC
+        while time.monotonic() < end and not os.path.exists(HOLD_MARKER):
+            time.sleep(3)
+        if not os.path.exists(HOLD_MARKER):
+            return False, "未完成客户端复核"
+        os.remove(HOLD_MARKER)
+    return True, f"{tool} 首轮和续聊两次本地推送均已核对，无审批卡"
+
+
 def case_codex_trusted(dm: str) -> tuple:
     """FC-13：Codex trusted 档 ⇒ 工作区内能写；git push 先出审批卡、不直接执行。
 
@@ -490,6 +538,8 @@ def case_codex_trusted(dm: str) -> tuple:
     `_SYSTEM_PREFIXES`）⇒ 这台机器上已经没有「可写、非系统、在工作区外」的路径可测，用例必挂、
     每跑一次还在家目录留文件。FC-13 里仍然成立、也最要紧的那一半是 git push 要审批，改测这个。
     """
+    if service_config().get("agent", {}).get("full_access") is True:
+        return case_full_access(dm)
     name = "lr-trust-" + time.strftime("%H%M%S")
     path = os.path.join(WORK, name)
     # 不写「回归测试」：Codex 会按用户级 AGENTS.md 的 her-regression 规则先跑技能同步脚本（2026-11-18 实测）
@@ -641,7 +691,7 @@ def case_ns_one_line(dm: str) -> tuple:
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
     if not chat:
-        return False, "6 分钟内没建群"
+        return False, "首轮超时及建群缓冲期内未找到测试群"
     gname = group_name(chat)
     if not gname.startswith("SN·Codex·"):
         return False, f"群名不对：{gname}"
@@ -679,7 +729,7 @@ def case_session_perm(dm: str) -> tuple:
         return False, "发 /ns 失败"
     chat = wait_new_group(before)
     if not chat:
-        return False, "6 分钟内没建群"
+        return False, "首轮超时及建群缓冲期内未找到测试群"
     if not wait_bot(chat, "LR-PERM-A", timeout=240):
         return False, "群里没等到 LR-PERM-A"
     if not os.path.exists(os.path.join(path, "a.txt")):
@@ -957,6 +1007,39 @@ def _service_groups():
     return GroupSetup(fs["app_id"], fs["app_secret"]), owner
 
 
+def _create_probe_group(client, owner, name):
+    started = time.time()
+    chat, code, msg = client.create(name, owner)
+    if not chat and code == 2200:
+        for delay in (2, 5, 10):
+            time.sleep(delay)
+            result = lark('im', '+chat-search', '--query', 'SN·回归·CEO', '--sort', 'create_time')
+            matches = [row for row in (result.get('data') or {}).get('chats', []) if row.get('name') == name]
+            if not matches:
+                continue
+            if len(matches) != 1:
+                break
+            candidate = matches[0]
+            created = datetime.fromisoformat(candidate['create_time'].replace('Z', '+00:00')).timestamp()
+            if not started - 2 <= created <= time.time() + 2 or not valid_record(candidate['chat_id'], name):
+                break
+            response = client._authed('GET', '/im/v1/chats/' + candidate['chat_id'])
+            info = response.get('data') or {}
+            if (response.get('code') == 0 and info.get('owner_id') == owner and info.get('name') == name
+                    and info.get('chat_status') == 'normal' and info.get('chat_type') == 'private'
+                    and info.get('chat_mode') == 'group' and info.get('external') is False
+                    and str(info.get('bot_count')) == str(info.get('user_count')) == '1'):
+                chat = candidate['chat_id']
+                register_test_group(chat, name)
+                print(f'已核实建群成功（回包 2200），登记回收 {name}', flush=True)
+                return chat, 0, ''
+            break
+        GROUP_CLEANUP_FAILURES.append((name, '建群回包不确定，需核对'))
+    if chat:
+        register_test_group(chat, name)
+    return chat, code, msg
+
+
 def _ceo_group(dm: str, name: str) -> tuple:
     """服务的机器人建一个群（林森当群主），设成 CEO 群 → (chat_id, 失败原因)。"""
     try:
@@ -965,10 +1048,9 @@ def _ceo_group(dm: str, name: str) -> tuple:
         return "", f"读不出服务的应用配置：{exc}"
     if not owner:
         return "", "config.toml 里没有 owner_open_ids"
-    chat, code, msg = client.create(name, owner)
-    if not chat:
+    chat, code, msg = _create_probe_group(client, owner, name)
+    if not chat or code:
         return "", f"建群失败 code={code} {msg}"
-    register_test_group(chat, name)
     time.sleep(4)
     if not send(chat, "/ceo 群"):
         return "", "发 /ceo 群失败"
@@ -979,7 +1061,7 @@ def _ceo_group(dm: str, name: str) -> tuple:
 
 def case_ceo_role(dm: str) -> tuple:
     """2.0.0 / CHA-03：CEO 按岗位派活，分工消息带岗位名，交付里带证据（服务端判定）。"""
-    name = "SN·回归·CEO岗位·" + time.strftime("%H%M%S")
+    name = "SN·回归·CEO岗位·" + secrets.token_hex(6)
     chat, why = _ceo_group(dm, name)
     if not chat:
         return False, why
@@ -1004,7 +1086,7 @@ def case_ceo_role(dm: str) -> tuple:
 
 def case_ceo_status_role(dm: str) -> tuple:
     """CH-11：/ceo 状态 显示岗位名。依赖 ceo_role 先跑过（同一个群也行，另建一个更干净）。"""
-    name = "SN·回归·CEO状态·" + time.strftime("%H%M%S")
+    name = "SN·回归·CEO状态·" + secrets.token_hex(6)
     chat, why = _ceo_group(dm, name)
     if not chat:
         return False, why
@@ -1046,7 +1128,10 @@ CASES = {
 }
 
 # 要停下来等人复核的用例：只按名字点名跑，默认全量回归不带上。
-HOLD_CASES = {"steer_hold": case_steer_hold}
+HOLD_CASES = {"steer_hold": case_steer_hold,
+              "access_hold": lambda dm: case_full_access(dm, hold=True),
+              "access_claude": lambda dm: case_full_access(dm, "claude"),
+              "access_opencode": lambda dm: case_full_access(dm, "opencode")}
 
 
 def case_group_probe(dm):
@@ -1057,10 +1142,9 @@ def case_group_probe(dm):
         return False, '私聊与运行中的服务身份不匹配，停止建群'
     client, owner = _service_groups()
     name = 'SN·回归·CEO群解散验证·' + secrets.token_hex(6)
-    chat, code, _ = client.create(name, owner)
+    chat, code, _ = _create_probe_group(client, owner, name)
     if not chat or code:
         return False, f'预检建群失败 code={code}'
-    register_test_group(chat, name)
     return True, '建群与解散回读'
 
 

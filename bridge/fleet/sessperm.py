@@ -2,7 +2,7 @@
 
 规则（林森 11-18）：
 - 从飞书开的会话（一张卡 / `/ns` / CEO 子任务）一律「全部授权」，开好就记下来。
-- 其他会话（电脑上原有的）建群时给三个按钮：只读 / 可写 / 全部授权；没选过就跟随全局档位。
+- 启用 Full Access 时，旧会话首次接入迁移为全部授权；未开启时仍跟随全局档位。
 - 在会话群里切权限（按钮或 `/权限 只读|可写|全部授权`）只改这个群绑定的会话，不动全局。
 
 落盘 `session_perms.json`：{"tool:sid": {"mode": ..., "origin": "feishu"|"group", "at": ...}}。
@@ -104,24 +104,48 @@ class SessionPerms:
         row = self.get(tool, sid)
         return bool(row and row.get("origin") == ORIGIN_FEISHU)
 
+    def adopt_full_access(self, sessions) -> int:
+        """仅迁移旧记录。启用后主人新选的低权限在重启和重新接入时仍有效。"""
+        with self._lock:
+            changed = 0
+            for tool, sid in sessions:
+                if not sid or tool not in ("claude", "codex", "opencode"):
+                    continue
+                key = self.key(tool, sid)
+                old = self._rows.get(key, {})
+                if old.get("access_v2"):
+                    continue
+                self._rows[key] = {"origin": ORIGIN_GROUP, **old, "mode": "trusted",
+                                   "access_v2": True, "at": self._now()}
+                changed += 1
+            if changed and not self._save():
+                logger.warning("会话权限迁移未落盘")
+            return changed
+
     def set(self, tool: str, sid: str, mode: str, origin: str = ORIGIN_GROUP) -> bool:
         if not sid or mode not in MODES:
             return False
         with self._lock:
             key = self.key(tool, sid)
             old = self._rows.pop(key, None) or {}
-            self._rows[key] = {"mode": mode, "origin": old.get("origin") or origin, "at": self._now()}
+            self._rows[key] = {"mode": mode, "origin": old.get("origin") or origin, "at": self._now(),
+                               "access_v2": bool(old.get("access_v2"))}
             while len(self._rows) > MAX_ROWS:
-                self._rows.pop(next(iter(self._rows)))
+                victim = next((item for item, row in self._rows.items()
+                               if item != key and row["mode"] == "trusted"), None)
+                if not victim:
+                    break
+                self._rows.pop(victim)
             return self._save()
 
-    def mark_feishu(self, tool: str, sid: str) -> bool:
+    def mark_feishu(self, tool: str, sid: str, *, full_access: bool = False) -> bool:
         """飞书上新开的会话：全部授权，并记下来源（建群时就不再给切换按钮）。"""
         if not sid:
             return False
         with self._lock:
             self._rows.pop(self.key(tool, sid), None)
-            self._rows[self.key(tool, sid)] = {"mode": "trusted", "origin": ORIGIN_FEISHU, "at": self._now()}
+            self._rows[self.key(tool, sid)] = {"mode": "trusted", "origin": ORIGIN_FEISHU, "at": self._now(),
+                                               "access_v2": full_access}
             return self._save()
 
 

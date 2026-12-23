@@ -341,6 +341,7 @@ class CeoUIMixin:
         bound = result.bound
         if not bound.on:
             binds.turn_on(bound.chat_id)
+        self._adopt_session(tool, sid)
         try:
             from .fleet import toolkit
 

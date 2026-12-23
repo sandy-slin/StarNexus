@@ -822,6 +822,7 @@ class CodexAdapter(Adapter):
             guard = self._guard() if approval_dir else ""
             if guard:
                 extra = guard_args(guard)
+                extra += ["-c", 'approval_policy="never"']
                 env["CARHER_APPROVAL_DIR"] = approval_dir
                 env["CARHER_HOOK_FLAVOR"] = "codex"
             else:

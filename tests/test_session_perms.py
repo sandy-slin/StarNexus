@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -108,6 +109,69 @@ class PolicyTest(unittest.TestCase):
 
     def test_sp10_feishu_sessions_full_access(self):
         self.assertEqual(app_mod._full_access(policy("readonly")).mode, "trusted")
+
+    def test_full_access_is_local_boolean_and_respects_ceiling(self):
+        filename = os.path.join(self.tmp, "test.toml")
+        for option, ceiling, expected in (("true", "trusted", True), ('"true"', "trusted", False),
+                                          ("false", "trusted", False), ("true", "write", False)):
+            with open(filename, "w") as stream:
+                stream.write('[feishu]\napp_id="test"\napp_secret="test"\n[agent]\nmode="trusted"\n'
+                             f'workspaces=["/tmp"]\nfull_access={option}\nmax_mode="{ceiling}"\n')
+            with mock.patch.object(app_mod, 'effective_ceiling', return_value=ceiling):
+                loaded = app_mod.Settings.load(filename).policy
+            self.assertEqual(app_mod._full_access(loaded).bypass_approvals, expected)
+            self.assertEqual(loaded.with_model("claude-opus-5-5").bypass_approvals, expected)
+            self.assertFalse(loaded.with_mode("write").bypass_approvals)
+
+    def test_migrate_only_attached_once_and_keep_later_owner_choice(self):
+        bridge = bridge_with(self.tmp, replace(policy("trusted"), full_access=True), BOUND)
+        store = bridge.session_perms
+        store.set("claude", "old", "write")
+        store.set("codex", "other", "readonly")
+        store.mark_feishu("codex", "t-1")
+        store.set("codex", "t-1", "readonly")
+        attached = [("claude", "old"), ("codex", "t-1"), ("opencode", "missing")]
+        self.assertEqual(store.adopt_full_access(attached), 3)
+        for tool, sid in attached:
+            self.assertTrue(bridge._session_policy(tool, sid).bypass_approvals)
+        self.assertEqual(store.mode("codex", "other"), "readonly")
+        self.assertTrue(store.from_feishu("codex", "t-1"))
+        bridge._apply_session_mode(BOUND, "readonly")
+        fresh = SessionPerms(store.path)
+        self.assertEqual(fresh.adopt_full_access(attached), 0)
+        self.assertEqual(fresh.mode("codex", "t-1"), "readonly")
+
+    def test_new_session_and_resume_share_same_hook_policy(self):
+        from bridge.approval import ApprovalGate
+        from bridge.runner import _context_for
+
+        bridge = bridge_with(self.tmp, replace(policy("trusted"), full_access=True), BOUND)
+        bridge.gate = ApprovalGate(os.path.join(self.tmp, "approvals"))
+        bridge.session_perms.mark_feishu("codex", "t-1", full_access=True)
+        self.assertIn("Full Access", _context_for("/tmp", bridge.policy))
+        for tool in ("codex", "claude"):
+            for sid in ("new-dm:test", "t-1", "ceo-m1-1"):
+                current = bridge._session_policy(tool, sid)
+                directory = bridge._fleet_approval_dir(tool, sid, current)
+                with open(os.path.join(directory, "TRUSTED")) as stream:
+                    self.assertEqual(stream.read(), "full-access-v1")
+                self.assertEqual(current.permission_mode(True), "bypassPermissions")
+        bridge._apply_session_mode(BOUND, "write")
+        bridge._adopt_session("codex", "t-1")
+        lower = bridge._session_policy("codex", "t-1")
+        self.assertEqual(lower.mode, "write")
+        directory = bridge._fleet_approval_dir("codex", "t-1", lower)
+        self.assertFalse(os.path.exists(os.path.join(directory, "TRUSTED")))
+
+    def test_desktop_attach_does_not_prompt_or_override_existing_session(self):
+        bridge = bridge_with(self.tmp, replace(policy(), full_access=True), BOUND)
+        bridge._adopt_session("codex", "t-1")
+        bridge._offer_session_perm("oc_g", "codex", "t-1", "repo")
+        self.assertFalse(bridge.cards)
+        self.assertTrue(bridge._session_policy("codex", "t-1").bypass_approvals)
+        self.assertEqual(bridge._session_policy("codex", "other").mode, "readonly")
+        bridge.fleet = SimpleNamespace(cached=lambda *args: SimpleNamespace(owner="app"))
+        self.assertIn("沿用它的权限", bridge._rights_line("codex", "t-1"))
 
 
 class GroupTest(unittest.TestCase):

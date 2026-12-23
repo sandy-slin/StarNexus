@@ -26,6 +26,14 @@ class LiveGroupCleanupTest(unittest.TestCase):
         live.register_test_group(self.chat, self.name)
         self.assertEqual(live.pending_test_groups(), {self.chat: self.name})
 
+    def test_group_created_after_slow_first_turn_is_still_collected(self):
+        live.EXPECTED_NAMES.add(self.name)
+        with patch.object(live, 'service_config', return_value={'agent': {'turn_timeout_sec': 900}}), \
+                patch.object(live, 'binds', side_effect=[{}, {self.chat: {'name': self.name}}]), \
+                patch.object(live.time, 'sleep'), patch.object(live.time, 'time', side_effect=[0, 1, 565]):
+            self.assertEqual(live.wait_new_group(set()), self.chat)
+        self.assertEqual(live.pending_test_groups(), {self.chat: self.name})
+
     def test_malformed_pending_file_fails_closed(self):
         for value in ('{', '["oc_test"]', '{"oc_invalid":"other"}'):
             self.path.write_text(value)
@@ -97,3 +105,22 @@ class LiveGroupCleanupTest(unittest.TestCase):
         with patch.object(live, 'binds', return_value={self.chat: bound}):
             live.discover_groups(set())
         self.assertEqual(live.pending_test_groups()[self.chat], bound['name'])
+
+    def test_ambiguous_create_recovers_only_verified_current_group(self):
+        client = Mock()
+        client.create.return_value = '', 2200, 'internal error'
+        name = 'SN·回归·CEO岗位·abcdef012345'
+        candidate = dict(name=name, chat_id=self.chat, create_time='2026-12-23T08:00:11Z')
+        result = {'ok': True, 'data': {'chats': [candidate]}}
+        info = dict(self.info, name=name, bot_count='1', chat_type='private')
+        client._authed.return_value = {'code': 0, 'data': info}
+        start = live.datetime.fromisoformat(candidate['create_time']).timestamp()
+        with patch.object(live.time, 'sleep'), patch.object(live, 'lark', return_value=result), \
+                patch.object(live.time, 'time', return_value=start) as clock:
+            for owner, now in [('other', start), ('ou_owner', start + 60)]:
+                clock.return_value = now
+                self.assertFalse(live._create_probe_group(client, owner, name)[0])
+                self.assertFalse(live.pending_test_groups())
+            clock.return_value = start
+            self.assertEqual(live._create_probe_group(client, 'ou_owner', name)[0], self.chat)
+            self.assertEqual(live.pending_test_groups(), {self.chat: name})
