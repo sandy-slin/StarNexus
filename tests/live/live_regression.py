@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 
 HOME = os.path.expanduser("~/.carher-feishu-agent")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -484,6 +485,8 @@ def case_choices(dm: str) -> tuple:
 
 def case_full_access(dm: str, tool: str = "codex", hold: bool = False) -> tuple:
     """只向新建的本地裸仓库推送，分别核验首轮和群内续聊的真实 ref。"""
+    if hold and os.path.exists(HOLD_MARKER):
+        return False, "上轮复核标记仍在，不启动本轮复核"
     name = "lr-fa-" + secrets.token_hex(4)
     folder = os.path.join(WORK, name)
     os.makedirs(folder, exist_ok=False)
@@ -1002,6 +1005,39 @@ def _service_groups():
     return GroupSetup(fs["app_id"], fs["app_secret"]), owner
 
 
+def _create_probe_group(client, owner, name):
+    started = time.time()
+    chat, code, msg = client.create(name, owner)
+    if not chat and code == 2200:
+        for delay in (2, 5, 10):
+            time.sleep(delay)
+            result = lark('im', '+chat-search', '--query', 'SN·回归·CEO', '--sort', 'create_time')
+            matches = [row for row in (result.get('data') or {}).get('chats', []) if row.get('name') == name]
+            if not matches:
+                continue
+            if len(matches) != 1:
+                break
+            candidate = matches[0]
+            created = datetime.fromisoformat(candidate['create_time'].replace('Z', '+00:00')).timestamp()
+            if not started - 2 <= created <= time.time() + 2 or not valid_record(candidate['chat_id'], name):
+                break
+            response = client._authed('GET', '/im/v1/chats/' + candidate['chat_id'])
+            info = response.get('data') or {}
+            if (response.get('code') == 0 and info.get('owner_id') == owner and info.get('name') == name
+                    and info.get('chat_status') == 'normal' and info.get('chat_type') == 'private'
+                    and info.get('chat_mode') == 'group' and info.get('external') is False
+                    and str(info.get('bot_count')) == str(info.get('user_count')) == '1'):
+                chat = candidate['chat_id']
+                register_test_group(chat, name)
+                print(f'已核实建群成功（回包 2200），登记回收 {name}', flush=True)
+                return chat, 0, ''
+            break
+        GROUP_CLEANUP_FAILURES.append((name, '建群回包不确定，需核对'))
+    if chat:
+        register_test_group(chat, name)
+    return chat, code, msg
+
+
 def _ceo_group(dm: str, name: str) -> tuple:
     """服务的机器人建一个群（林森当群主），设成 CEO 群 → (chat_id, 失败原因)。"""
     try:
@@ -1010,10 +1046,9 @@ def _ceo_group(dm: str, name: str) -> tuple:
         return "", f"读不出服务的应用配置：{exc}"
     if not owner:
         return "", "config.toml 里没有 owner_open_ids"
-    chat, code, msg = client.create(name, owner)
-    if not chat:
+    chat, code, msg = _create_probe_group(client, owner, name)
+    if not chat or code:
         return "", f"建群失败 code={code} {msg}"
-    register_test_group(chat, name)
     time.sleep(4)
     if not send(chat, "/ceo 群"):
         return "", "发 /ceo 群失败"
@@ -1024,7 +1059,7 @@ def _ceo_group(dm: str, name: str) -> tuple:
 
 def case_ceo_role(dm: str) -> tuple:
     """2.0.0 / CHA-03：CEO 按岗位派活，分工消息带岗位名，交付里带证据（服务端判定）。"""
-    name = "SN·回归·CEO岗位·" + time.strftime("%H%M%S")
+    name = "SN·回归·CEO岗位·" + secrets.token_hex(6)
     chat, why = _ceo_group(dm, name)
     if not chat:
         return False, why
@@ -1049,7 +1084,7 @@ def case_ceo_role(dm: str) -> tuple:
 
 def case_ceo_status_role(dm: str) -> tuple:
     """CH-11：/ceo 状态 显示岗位名。依赖 ceo_role 先跑过（同一个群也行，另建一个更干净）。"""
-    name = "SN·回归·CEO状态·" + time.strftime("%H%M%S")
+    name = "SN·回归·CEO状态·" + secrets.token_hex(6)
     chat, why = _ceo_group(dm, name)
     if not chat:
         return False, why
@@ -1105,10 +1140,9 @@ def case_group_probe(dm):
         return False, '私聊与运行中的服务身份不匹配，停止建群'
     client, owner = _service_groups()
     name = 'SN·回归·CEO群解散验证·' + secrets.token_hex(6)
-    chat, code, _ = client.create(name, owner)
+    chat, code, _ = _create_probe_group(client, owner, name)
     if not chat or code:
         return False, f'预检建群失败 code={code}'
-    register_test_group(chat, name)
     return True, '建群与解散回读'
 
 
