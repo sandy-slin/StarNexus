@@ -149,10 +149,14 @@ class ClaudeBrain:
         try:
             return self._ask_once(prompt, schema)
         except json.JSONDecodeError as exc:
-            if schema is not PLAN_SCHEMA:
+            if schema not in (PLAN_SCHEMA, REVIEW_SCHEMA):
                 raise BrainError('CEO 大脑没按格式回答') from exc
+            logger.warning("CEO 大脑没按格式回答，重问一次：%s", _clip(exc.doc or "", 160))
+        # 🔴 2026-12-24 真机：复核时大脑偶尔只回一段文字（「我没有工具检查 docs/product」），连 JSON 都没有，
+        # 任务就直接失败（48c7c8b5）。复核和规划一样重问一次；大脑不带工具，重问没有副作用。
+        what = '任务分工' if schema is PLAN_SCHEMA else '复核结论'
         try:
-            return self._ask_once(prompt + '\n仅返回符合指定 JSON Schema 的任务分工，不要附带解释或代码围栏。', schema)
+            return self._ask_once(prompt + f'\n不需要也不能用任何工具，只根据上面的文字判断。仅返回符合指定 JSON Schema 的{what}，不要附带解释或代码围栏。', schema)
         except json.JSONDecodeError as exc:
             raise BrainError('CEO 大脑没按格式回答') from exc
 
@@ -183,6 +187,8 @@ class ClaudeBrain:
         if not isinstance(out, dict):
             raw = data.get('result')
             if not isinstance(raw, str) or proc.returncode:
+                logger.warning("CEO 大脑无结构化输出：退出码=%s subtype=%s result=%s", proc.returncode,
+                            data.get("subtype"), _clip(str(raw or ""), 160))
                 raise BrainError('CEO 大脑没按格式回答')
             out = json_from_text(raw, schema)
         if not isinstance(out, dict):

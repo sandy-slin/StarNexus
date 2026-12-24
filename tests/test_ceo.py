@@ -363,7 +363,7 @@ class BrainTest(unittest.TestCase):
         valid = SimpleNamespace(returncode=0, stdout='{"structured_output":{"summary":"ok"}}')
         runner = Mock(side_effect=[invalid, valid])
         self.assertEqual(ceo.ClaudeBrain(run=runner).ask('hi', ceo.PLAN_SCHEMA)['summary'], 'ok')
-        for schema, count in ((ceo.PLAN_SCHEMA, 2), (ceo.REVIEW_SCHEMA, 1)):
+        for schema, count in ((ceo.PLAN_SCHEMA, 2), (ceo.REVIEW_SCHEMA, 2)):
             runner = Mock(return_value=invalid)
             with self.assertRaises(ceo.BrainError):
                 ceo.ClaudeBrain(run=runner).ask('hi', schema)
