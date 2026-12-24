@@ -296,7 +296,24 @@ class Deployer:
 
     # ---------- 主流程 ----------
 
-    def deploy(self, source: str, ref: str, *, repo: str = "", trigger: str = "") -> dict:
+    def behind_current(self, repo_dir: str, commit: str, previous: str) -> str:
+        """要部署的提交不包含正在跑的那个提交 ⇒ 返回说明（部署会把已上线的功能退掉）；包含 / 判断不了 ⇒ ""。
+
+        🔴 2026-12-24 真机：别人发了 2.3.0（正在跑），我从 2.3.0 之前的 main 拉的分支部署候选，
+        2.3.0 的功能被退掉约 4 分半。回滚（--rollback）和明确要降级（--allow-downgrade）不走这道检查。
+        """
+        cur = str(self.release_info(previous).get("commit") or "") if previous else ""
+        if not cur or not commit or cur == commit:
+            return ""
+        res = subprocess.run(["git", "-C", repo_dir, "merge-base", "--is-ancestor", cur, commit],
+                             capture_output=True, text=True)
+        if res.returncode == 1:
+            return (f"要部署的 {commit[:7]} 不包含正在跑的 {previous}（{cur[:7]}）：部署会把已上线的功能退掉。"
+                    "先把最新 main 合进来再部署；确实要降级加 --allow-downgrade")
+        return ""  # 0 = 包含；其他 = 仓库里没有那个提交等，判断不了就不拦
+
+    def deploy(self, source: str, ref: str, *, repo: str = "", trigger: str = "",
+               allow_downgrade: bool = False) -> dict:
         """→ {outcome: deployed|unchanged|failed|rolled_back, name, tag, commit, detail}。"""
         trigger = trigger or f"人工（{os.environ.get('USER', '?')}）"
         result = {"outcome": "failed", "name": "", "tag": "", "commit": "", "detail": "", "trigger": trigger}
@@ -311,6 +328,12 @@ class Deployer:
         if not previous:
             result["detail"] = "运行目录还没迁移成 releases/ + current，先跑 --adopt"
             return self._finish(result, notify=True)
+        if not allow_downgrade:
+            why = self.behind_current(repo_dir, commit, previous)
+            if why:
+                result["detail"] = why
+                log(why)
+                return self._finish(result, notify=False)
         if previous == name:
             result.update(outcome="unchanged", detail="current 已经是这个版本")
             self._finish(result)
@@ -619,6 +642,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--rollback", action="store_true", help="切回上一个保留的版本")
     ap.add_argument("--adopt", default="", metavar="NAME", help="一次性迁移：把现有 bridge/ 登记成 releases/NAME")
     ap.add_argument("--home", default=APP_HOME, help=argparse.SUPPRESS)
+    ap.add_argument("--allow-downgrade", action="store_true",
+                    help="要部署的提交不包含正在跑的版本也照样部署（会退掉已上线的功能）")
     ap.add_argument("--interrupt-ceo", action="store_true",
                     help="有 CEO 任务在跑也照样部署（会把它打断成「被重启打断」，要发 /ceo 继续）")
     args = ap.parse_args(argv)
@@ -655,7 +680,8 @@ def main(argv: Optional[list] = None) -> int:
                 log(f"{repo} 不是 git 仓库")
                 return 2
             repo = top.stdout.strip()
-        result = dep.deploy(args.source, args.ref, repo=repo, trigger=args.trigger)
+        result = dep.deploy(args.source, args.ref, repo=repo, trigger=args.trigger,
+                            allow_downgrade=args.allow_downgrade)
     return 0 if result["outcome"] in ("deployed", "unchanged") else 1
 
 
