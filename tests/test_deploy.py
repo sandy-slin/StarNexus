@@ -472,6 +472,34 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class DowngradeGuardTest(DeployBase):
+    """2026-12-24 真机：从旧 main 拉的分支部署，把已上线的 2.3.0 退掉了 ⇒ 不包含正在跑的提交就不部署。"""
+
+    def test_branch_missing_running_commit_is_refused(self):
+        svc, dep = self.make()
+        self.adopt_v1(dep)
+        c2 = commit_change(self.repo, "V2")
+        self.assertEqual(dep.deploy("local", c2, repo=self.repo)["outcome"], "deployed")
+        git(self.repo, "checkout", "-q", "-b", "old", self.c1)      # 从 V2 之前拉的分支
+        c3 = commit_change(self.repo, "V3-old-base")
+        res = dep.deploy("local", c3, repo=self.repo)
+        self.assertEqual(res["outcome"], "failed")
+        self.assertIn("不包含正在跑的", res["detail"])
+        self.assertEqual(self.code(), "V2")                      # 没被退掉
+        res = dep.deploy("local", c3, repo=self.repo, allow_downgrade=True)
+        self.assertEqual(res["outcome"], "deployed")
+        self.assertEqual(self.code(), "V3-old-base")
+
+    def test_descendant_deploys_normally(self):
+        svc, dep = self.make()
+        self.adopt_v1(dep)
+        c2 = commit_change(self.repo, "V2")
+        self.assertEqual(dep.deploy("local", c2, repo=self.repo)["outcome"], "deployed")
+        c3 = commit_change(self.repo, "V3")
+        self.assertEqual(dep.deploy("local", c3, repo=self.repo)["outcome"], "deployed")
+        self.assertEqual(self.code(), "V3")
+
+
 class CeoGuardTest(unittest.TestCase):
     """deploy.py --from local / github：有 CEO 任务没结束就不部署，除非 --interrupt-ceo。"""
 

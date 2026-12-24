@@ -5348,6 +5348,12 @@ class Bridge(CeoUIMixin):
         if action == "resume":
             self._say(chat_id, await asyncio.to_thread(ceo.resume, chat_id))
             return
+        if action in ("accept", "reject"):
+            if not in_group:
+                self._say(chat_id, "要在那个任务的 CEO 群里发。")
+                return
+            self._say(chat_id, await asyncio.to_thread(ceo.decide_latest, chat_id, action, arg))
+            return
         ok, msg = await asyncio.to_thread(ceo.start, chat_id, arg)
         if not ok:
             self._say(chat_id, msg)

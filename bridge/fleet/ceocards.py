@@ -292,6 +292,8 @@ def build_delivery_card(m: dict, escape: Callable[[str], str] = lambda s: s, dec
         return _card(f"🏁 CEO 交付 · {title}", "orange", elements)
     mid = m.get("id", "")
     elements.append(_row(_button("✅ 通过", "accept", mid, "primary"), _button("↩️ 退回", "reject", mid)))
+    # 飞书卡片按钮回调约 15 天后失效（2026-12-24 主人反馈点不动）⇒ 卡上写明文字等价
+    elements.append(_md("按钮点不动时，在群里发「/ceo 通过」或「/ceo 退回 要改什么」。", small=True))
     return _card(f"🏁 CEO 交付 · {title}", "green", elements)
 
 

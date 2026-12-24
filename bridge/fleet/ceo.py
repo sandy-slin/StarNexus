@@ -149,10 +149,14 @@ class ClaudeBrain:
         try:
             return self._ask_once(prompt, schema)
         except json.JSONDecodeError as exc:
-            if schema is not PLAN_SCHEMA:
+            if schema not in (PLAN_SCHEMA, REVIEW_SCHEMA):
                 raise BrainError('CEO 大脑没按格式回答') from exc
+            logger.warning("CEO 大脑没按格式回答，重问一次：%s", _clip(exc.doc or "", 160))
+        # 🔴 2026-12-24 真机：复核时大脑偶尔只回一段文字（「我没有工具检查 docs/product」），连 JSON 都没有，
+        # 任务就直接失败（48c7c8b5）。复核和规划一样重问一次；大脑不带工具，重问没有副作用。
+        what = '任务分工' if schema is PLAN_SCHEMA else '复核结论'
         try:
-            return self._ask_once(prompt + '\n仅返回符合指定 JSON Schema 的任务分工，不要附带解释或代码围栏。', schema)
+            return self._ask_once(prompt + f'\n不需要也不能用任何工具，只根据上面的文字判断。仅返回符合指定 JSON Schema 的{what}，不要附带解释或代码围栏。', schema)
         except json.JSONDecodeError as exc:
             raise BrainError('CEO 大脑没按格式回答') from exc
 
@@ -183,11 +187,41 @@ class ClaudeBrain:
         if not isinstance(out, dict):
             raw = data.get('result')
             if not isinstance(raw, str) or proc.returncode:
+                logger.warning("CEO 大脑无结构化输出：退出码=%s subtype=%s result=%s", proc.returncode,
+                            data.get("subtype"), _clip(str(raw or ""), 160))
                 raise BrainError('CEO 大脑没按格式回答')
-            out = json.loads(raw)
+            out = json_from_text(raw, schema)
         if not isinstance(out, dict):
             raise BrainError("CEO 大脑没按格式回答")
         return out
+
+
+def json_from_text(raw: str, schema: dict) -> dict:
+    """大脑没走结构化输出、把 JSON 写在文字里时，把它取出来。
+
+    🔴 2026-12-24 真机（claude 2.1.358，sonnet-5-5）：同样参数 4 次里约 1 次不调结构化输出，
+    改成一段文字「我没有 StructuredOutput 工具……下面直接给出同样内容」+ ```json 代码块。
+    规划失败重问那一次也可能再撞上，任务就拆不成。这里先整段按 JSON 解析，不行就取代码块或
+    第一个 `{` 到最后一个 `}`；取出来的必须含 schema 的必填字段，否则仍算没按格式（JSONDecodeError，
+    交给 ask() 原有的重问逻辑）。
+    """
+    text = raw.strip()
+    candidates = [text]
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    if fence:
+        candidates.append(fence.group(1))
+    lo, hi = text.find("{"), text.rfind("}")
+    if 0 <= lo < hi:
+        candidates.append(text[lo:hi + 1])
+    need = set((schema or {}).get("required") or [])
+    for cand in candidates:
+        try:
+            got = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and need <= set(got):
+            return got
+    raise json.JSONDecodeError("没有找到符合格式的 JSON", text, 0)
 
 
 def accept_lines(goal: str, limit: int = 6) -> list:
@@ -548,6 +582,24 @@ class Orchestrator:
         """CH-33：记一次打扰董事长（决策卡 / 问人）。"""
         b = m.setdefault("bother", {"asks": 0})
         b[kind] = int(b.get(kind, 0)) + 1
+
+    def decide_latest(self, chat_id: str, verdict: str, text: str = "") -> str:
+        """文字版「通过 / 退回」：作用在这个群最近一个已交付、还没裁决的任务上。退回带了话 ⇒ 直接开新一轮。"""
+        with self.store.lock:
+            rows = [m for m in self.store.missions.values()
+                    if m.get("chat_id") == chat_id and m.get("state") == "done" and not m.get("verdict")]
+            m = max(rows, key=lambda x: x.get("created_at", 0)) if rows else None
+        if m is None:
+            return "这个群里没有等你验收的交付。"
+        ok, msg = self.decide(chat_id, m["id"], verdict)
+        if not ok:
+            return msg
+        if verdict == "reject" and text:
+            self.reopen(chat_id, text)
+            return f"↩️ 已退回「{short(m['goal'], 30)}」，按你说的接着做。"
+        if verdict == "accept":
+            return f"✅ 已通过「{short(m['goal'], 30)}」，任务关闭。"
+        return msg
 
     def decide(self, chat_id: str, mid: str, verdict: str) -> tuple:
         """交付卡上的「通过」/「退回」→ (成没成, 给董事长的一句话)。"""
@@ -1016,6 +1068,7 @@ CEO_HELP = (
     "- `/ceo 群`：把当前群设成 CEO 群，之后在群里直接说话就是给 CEO 的\n"
     "- `/ceo 状态`：看当前任务进度\n"
     "- `/ceo 停`：叫停当前任务；`/ceo 继续`：接着做被重启打断的任务\n"
+    "- `/ceo 通过` / `/ceo 退回 要改什么`：和交付卡上两个按钮一样（卡片按钮过期点不动时用）\n"
     "- `/ceo 退出`：这个群不再当 CEO 群"
 )
 
@@ -1039,6 +1092,12 @@ def parse_command(text: str) -> tuple:
         return "stop", ""
     if rest in ("继续", "resume"):
         return "resume", ""
+    # 飞书卡片按钮回调过期（发出约 15 天后点不动，2026-12-24 主人反馈）⇒ 每个按钮都要有文字等价：
+    # `/ceo 通过`、`/ceo 退回 要改什么`
+    if rest in ("通过", "验收通过", "accept", "ok"):
+        return "accept", ""
+    if word in ("退回", "reject"):
+        return "reject", rest[len(word):].strip()
     if word in ("帮助", "help"):
         return "help", ""
     return "start", rest
