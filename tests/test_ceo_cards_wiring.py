@@ -271,3 +271,48 @@ class NonOwnerCannotReachCeoTest(unittest.TestCase):
         run(b._handle_ceo_command("group:oc_ceo", "oc_ceo", "/ceo 退出", sender="ou_stranger"))
         self.assertTrue(b.ceo.is_ceo_chat("oc_ceo"))
         self.assertTrue(run(b._maybe_ceo_text("group:oc_ceo", "oc_ceo", "做事", sender="ou_me")))
+
+
+class TextVerdictTest(unittest.TestCase):
+    """2026-12-24 主人反馈：交付卡发出超过 15 天按钮失效 ⇒ /ceo 通过、/ceo 退回 要改什么 文字等价。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.b = make_bridge(self.root)
+        ok, self.mid = self.b.ceo.start("oc_ceo", "做事")
+
+    def last(self):
+        return self.b.said[-1][1]
+
+    def test_parse(self):
+        self.assertEqual(ceo.parse_command("/ceo 通过"), ("accept", ""))
+        self.assertEqual(ceo.parse_command("/ceo 退回 再数一遍"), ("reject", "再数一遍"))
+        self.assertEqual(ceo.parse_command("/ceo 退回"), ("reject", ""))
+        self.assertEqual(ceo.parse_command("/ceo 通过一下这个方案"), ("start", "通过一下这个方案"))
+
+    def test_text_accept(self):
+        run(self.b._handle_ceo_command("group:oc_ceo", "oc_ceo", "/ceo 通过"))
+        self.assertIn("已通过", self.last())
+        self.assertEqual(self.b.ceo.store.missions[self.mid]["verdict"], "accept")
+        run(self.b._handle_ceo_command("group:oc_ceo", "oc_ceo", "/ceo 通过"))
+        self.assertIn("没有等你验收", self.last())
+
+    def test_text_reject_with_reason_reopens(self):
+        run(self.b._handle_ceo_command("group:oc_ceo", "oc_ceo", "/ceo 退回 结论要写数字"))
+        m = self.b.ceo.store.missions[self.mid]
+        self.assertIn("结论要写数字", m["human"])
+        self.assertEqual(len(self.b.ceo.store.missions), 1)
+
+    def test_text_reject_without_reason_waits(self):
+        run(self.b._handle_ceo_command("group:oc_ceo", "oc_ceo", "/ceo 退回"))
+        self.assertEqual(self.b.ceo.store.missions[self.mid]["verdict"], "reject")
+        self.assertIn("说一句要改什么", self.last())
+
+    def test_dm_refused(self):
+        run(self.b._handle_ceo_command("dm:ou_me", "oc_dm", "/ceo 通过"))
+        self.assertIn("CEO 群里发", self.last())
+
+    def test_card_mentions_text_fallback(self):
+        m = self.b.ceo.store.missions[self.mid]
+        self.assertIn("/ceo 通过", json.dumps(ceocards.build_delivery_card(m), ensure_ascii=False))

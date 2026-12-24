@@ -549,6 +549,24 @@ class Orchestrator:
         b = m.setdefault("bother", {"asks": 0})
         b[kind] = int(b.get(kind, 0)) + 1
 
+    def decide_latest(self, chat_id: str, verdict: str, text: str = "") -> str:
+        """文字版「通过 / 退回」：作用在这个群最近一个已交付、还没裁决的任务上。退回带了话 ⇒ 直接开新一轮。"""
+        with self.store.lock:
+            rows = [m for m in self.store.missions.values()
+                    if m.get("chat_id") == chat_id and m.get("state") == "done" and not m.get("verdict")]
+            m = max(rows, key=lambda x: x.get("created_at", 0)) if rows else None
+        if m is None:
+            return "这个群里没有等你验收的交付。"
+        ok, msg = self.decide(chat_id, m["id"], verdict)
+        if not ok:
+            return msg
+        if verdict == "reject" and text:
+            self.reopen(chat_id, text)
+            return f"↩️ 已退回「{short(m['goal'], 30)}」，按你说的接着做。"
+        if verdict == "accept":
+            return f"✅ 已通过「{short(m['goal'], 30)}」，任务关闭。"
+        return msg
+
     def decide(self, chat_id: str, mid: str, verdict: str) -> tuple:
         """交付卡上的「通过」/「退回」→ (成没成, 给董事长的一句话)。"""
         with self.store.lock:
@@ -1016,6 +1034,7 @@ CEO_HELP = (
     "- `/ceo 群`：把当前群设成 CEO 群，之后在群里直接说话就是给 CEO 的\n"
     "- `/ceo 状态`：看当前任务进度\n"
     "- `/ceo 停`：叫停当前任务；`/ceo 继续`：接着做被重启打断的任务\n"
+    "- `/ceo 通过` / `/ceo 退回 要改什么`：和交付卡上两个按钮一样（卡片按钮过期点不动时用）\n"
     "- `/ceo 退出`：这个群不再当 CEO 群"
 )
 
@@ -1039,6 +1058,12 @@ def parse_command(text: str) -> tuple:
         return "stop", ""
     if rest in ("继续", "resume"):
         return "resume", ""
+    # 飞书卡片按钮回调过期（发出约 15 天后点不动，2026-12-24 主人反馈）⇒ 每个按钮都要有文字等价：
+    # `/ceo 通过`、`/ceo 退回 要改什么`
+    if rest in ("通过", "验收通过", "accept", "ok"):
+        return "accept", ""
+    if word in ("退回", "reject"):
+        return "reject", rest[len(word):].strip()
     if word in ("帮助", "help"):
         return "help", ""
     return "start", rest
