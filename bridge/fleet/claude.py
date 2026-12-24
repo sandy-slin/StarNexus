@@ -910,6 +910,20 @@ class ClaudeAdapter(Adapter):
 
     # ---------- read ----------
 
+    def next_step(self, id: str):
+        """最近这一轮 App「下一步」框里的问题和按钮（`nextstep.Offer`）；没有 / 读不出 ⇒ None。"""
+        from .nextstep import wrap_up_offer
+
+        path = self._jsonl_path(id, include_bridge=True)
+        if not path:
+            return None
+        try:
+            records, _ = _read_tail(path, PENDING_TAIL_BYTES)
+            return wrap_up_offer(records, lambda content: bool(_clean_user_text(_content_text(content))))
+        except Exception:  # noqa: BLE001 —— 只是少几个按钮
+            logger.debug("读「下一步」框失败", exc_info=True)
+            return None
+
     def read(self, id: str, n: int = 4) -> list:
         self.last_error = ""
         n = max(int(n or 0), 0)
