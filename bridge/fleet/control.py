@@ -222,6 +222,17 @@ class FleetControl:
             return ""
         return ""
 
+    def next_step(self, tool: str, sid: str):
+        """这一轮收尾时 App「下一步」框的问题和按钮；这家没有 / 读不出 ⇒ None。"""
+        adapter = self.fleet.adapter(tool)
+        reader = getattr(adapter, "next_step", None)
+        if reader is None or not sid:
+            return None
+        try:
+            return reader(sid)
+        except Exception:  # noqa: BLE001
+            return None
+
     def detail(self, tool: str, sid: str, n: int = DETAIL_MESSAGES) -> tuple:
         """(Session 或 None, 最近 n 条, 一句说明)。状态现查；查不到用上次扫描的并说明。"""
         adapter = self.fleet.adapter(tool)
