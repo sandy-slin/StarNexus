@@ -4232,8 +4232,8 @@ class Bridge(CeoUIMixin):
 
             body = _md_normalize(result.text or "")
             await self._send_reply_maybe_doc(chat_id, f"🖥 {target.label}", body, tail)
-            self._send_buttons(chat_id, self._choice_buttons(scope, chat_id, target.tool, target.id,
-                                                             result.text or "") + buttons)
+            choice = self._choice_buttons(scope, chat_id, target.tool, target.id, result.text or "")
+            self._send_buttons(chat_id, choice + buttons, note=self._choice_note(scope) if choice else "")
         elif _stopped_by_owner(result):
             look = fleet_button("open", target.tool, target.id, "👀 看看它现在")
             self._say_with_buttons(
@@ -6056,7 +6056,7 @@ class Bridge(CeoUIMixin):
                 choice = self._choice_buttons(target_scope, target_chat_id, tool, result.session_id,
                                               result.text or "")
                 if choice:
-                    self._send_buttons(target_chat_id, choice)
+                    self._send_buttons(target_chat_id, choice, note=self._choice_note(target_scope))
             elif _waiting_approval(result):
                 self._say(target_chat_id, f"🔒 会话已经开了，{target.label} {result.text}{tail}")
             else:
@@ -6168,26 +6168,43 @@ class Bridge(CeoUIMixin):
         clean, _hits = redact(body)
         return longreply.publish(bm._http, token, longreply.title_for(label.lstrip("🖥🆕 "), clean), clean, owner)
 
-    def _choice_buttons(self, scope: str, chat_id: str, tool: str, sid: str, text: str) -> list:
-        """回复结尾是「选一个」⇒ 每个选项一个按钮（FC-07）。选项文字记在服务端，按钮只带序号。
+    def _choice_buttons(self, scope: str, chat_id: str, tool: str, sid: str, text: str,
+                        next_step=None) -> list:
+        """这一轮结尾「等你定」⇒ 按钮（FC-07 + 下一步框）。选项文字记在服务端，按钮只带序号。
+
+        来源按 `nextstep.offer_for` 的顺序：桌面 App 的「下一步」框（`next_step`，不给就现读）>
+        回复结尾的编号选项 > 回复结尾的是非题（「好，做吧 / 先不用」）。点一下 = 把那句话发回同一个会话。
+        问题只在下一步框里时（回复正文里没有），问题记在 offer 的 `question`，由 `_choice_note` 写上卡。
 
         「可多选」时（`choices.wants_multi`）：每项是**勾/取消**按钮 + 一个「✅ 就这些」提交，
         点项不立即发、攒着，点提交才把勾中的几项一起发回会话。单选保持老行为（点一下直接发）。
         """
         from .fleet.actions import _button
-        from .fleet.choices import choice_value, extract_choices, multi_value, submit_value, wants_multi
+        from .fleet.choices import choice_value, multi_value, submit_value, wants_multi
+        from .fleet.nextstep import offer_for
 
-        options = extract_choices(text)
-        if not options or not sid:
+        if not sid:
+            return []
+        if next_step is None:
+            reader = getattr(getattr(self, "fleet", None), "next_step", None)
+            if reader is not None:
+                try:
+                    next_step = reader(tool, sid)
+                except Exception:  # noqa: BLE001 —— 只是少了下一步框那几个按钮
+                    next_step = None
+        offer = offer_for(text, next_step)
+        options = list(offer.options) if offer is not None else []
+        if not options:
             return []
         import secrets
 
         nonce = secrets.token_hex(6)
-        multi = wants_multi(text)
+        multi = offer.source == "numbered" and wants_multi(text)
         if not hasattr(self, "_choice_offers"):
             self._choice_offers = {}
         self._choice_offers[scope] = {"n": nonce, "options": options, "tool": tool, "sid": sid,
-                                      "chat_id": chat_id, "multi": multi, "picked": set()}
+                                      "chat_id": chat_id, "multi": multi, "picked": set(),
+                                      "question": offer.question, "source": offer.source}
         from .redact import redact
 
         if not multi:
@@ -6197,6 +6214,17 @@ class Bridge(CeoUIMixin):
         buttons = [_button(f"☐ {redact(label)[0]}", multi_value(nonce, i)) for i, label in enumerate(options)]
         buttons.append(_button("✅ 就这些", submit_value(nonce), primary=True))
         return buttons
+
+    def _choice_note(self, scope: str) -> str:
+        """刚挂上的那组按钮要不要在卡上写问题：只有下一步框的问题要写（回复正文里没有）。先脱敏再转义。"""
+        offer = getattr(self, "_choice_offers", {}).get(scope) or {}
+        question = str(offer.get("question") or "")
+        if not question:
+            return ""
+        from .redact import redact
+        from .reply import escape_card
+
+        return f"❓ {escape_card(redact(question)[0])}"
 
     def _multi_choice_card(self, offer: dict) -> dict:
         """多选卡当前样子：勾中的项 ☑、没勾的 ☐，底下「✅ 就这些」。用于 toggle 后原地更新。"""
@@ -7884,8 +7912,11 @@ class Bridge(CeoUIMixin):
         self._send_buttons(chat_id, buttons)
         return ok
 
-    def _send_buttons(self, chat_id: str, buttons) -> bool:
-        """只发那张按钮小卡片（前面那条话已经发过了，比如走 replier.send 的长回复）。"""
+    def _send_buttons(self, chat_id: str, buttons, note: str = "") -> bool:
+        """只发那张按钮小卡片（前面那条话已经发过了，比如走 replier.send 的长回复）。
+
+        `note`：卡上按钮前的一句小字（调用方已脱敏、转义），比如下一步框的问题。
+        """
         from .fleet.actions import build_buttons_card, typed_fallback
 
         buttons = [b for b in (buttons or ()) if b]
@@ -7893,7 +7924,7 @@ class Bridge(CeoUIMixin):
             return False
         sender = getattr(getattr(self, "replier", None), "send_card", None)
         try:
-            sent = sender is not None and bool(sender(chat_id, build_buttons_card(buttons)))
+            sent = sender is not None and bool(sender(chat_id, build_buttons_card(buttons, note)))
         except Exception:  # noqa: BLE001 —— 飞书接口超时 / 网络抖动
             logger.exception("按钮卡发送抛异常，退成文字")
             sent = False
@@ -8782,6 +8813,17 @@ class Bridge(CeoUIMixin):
                 ok = self._push_needs_you(push, text)
             else:
                 ok = self._say(push.chat_id, text)
+                # 电脑上跑完一轮停在「等你定」（App 下一步框 / 编号选项 / 是非题）⇒ 群里也给按钮，
+                # 点了把那句话发回这个会话（同群里直接打字）。
+                if ok:
+                    scope = f"group:{push.chat_id}"
+                    try:
+                        choice = self._choice_buttons(scope, push.chat_id, sess.tool, sess.id, last_reply)
+                    except Exception:  # noqa: BLE001 —— 只是少几个按钮，推送本身已经发了
+                        logger.debug("群进展推送：挂按钮失败", exc_info=True)
+                        choice = []
+                    if choice:
+                        self._send_buttons(push.chat_id, choice, note=self._choice_note(scope))
             logger.info("群进展推送 类型=%s tool=%s 会话=%s 送达=%s", push.kind, sess.tool,
                         str(sess.id)[:8], ok)
 
