@@ -184,10 +184,38 @@ class ClaudeBrain:
             raw = data.get('result')
             if not isinstance(raw, str) or proc.returncode:
                 raise BrainError('CEO 大脑没按格式回答')
-            out = json.loads(raw)
+            out = json_from_text(raw, schema)
         if not isinstance(out, dict):
             raise BrainError("CEO 大脑没按格式回答")
         return out
+
+
+def json_from_text(raw: str, schema: dict) -> dict:
+    """大脑没走结构化输出、把 JSON 写在文字里时，把它取出来。
+
+    🔴 2026-12-24 真机（claude 2.1.358，sonnet-5-5）：同样参数 4 次里约 1 次不调结构化输出，
+    改成一段文字「我没有 StructuredOutput 工具……下面直接给出同样内容」+ ```json 代码块。
+    规划失败重问那一次也可能再撞上，任务就拆不成。这里先整段按 JSON 解析，不行就取代码块或
+    第一个 `{` 到最后一个 `}`；取出来的必须含 schema 的必填字段，否则仍算没按格式（JSONDecodeError，
+    交给 ask() 原有的重问逻辑）。
+    """
+    text = raw.strip()
+    candidates = [text]
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    if fence:
+        candidates.append(fence.group(1))
+    lo, hi = text.find("{"), text.rfind("}")
+    if 0 <= lo < hi:
+        candidates.append(text[lo:hi + 1])
+    need = set((schema or {}).get("required") or [])
+    for cand in candidates:
+        try:
+            got = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and need <= set(got):
+            return got
+    raise json.JSONDecodeError("没有找到符合格式的 JSON", text, 0)
 
 
 def accept_lines(goal: str, limit: int = 6) -> list:

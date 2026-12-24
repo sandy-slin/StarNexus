@@ -396,3 +396,29 @@ class BrainTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JsonFromProseTest(unittest.TestCase):
+    """2026-12-24 真机：大脑约 1/4 不调结构化输出，把 JSON 写进文字 + ```json 代码块 ⇒ 取出来用。"""
+
+    def run_brain(self, result_text, schema):
+        import json as _json
+        from unittest.mock import Mock
+        runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=_json.dumps({"result": result_text})))
+        return ceo.ClaudeBrain(run=runner).ask("hi", schema), runner.call_count
+
+    def test_fenced_json_in_prose_is_used(self):
+        text = '我没有 StructuredOutput 工具，下面直接给出：\n```json\n{"summary": "一路", "subtasks": [{"title": "数", "tool": "claude", "brief": "数文件"}]}\n```'
+        out, calls = self.run_brain(text, ceo.PLAN_SCHEMA)
+        self.assertEqual(out["summary"], "一路")
+        self.assertEqual(calls, 1)
+
+    def test_review_json_without_fence(self):
+        out, _ = self.run_brain('结论如下 {"summary": "好", "decision": "finish", "report": "r"} 以上', ceo.REVIEW_SCHEMA)
+        self.assertEqual(out["decision"], "finish")
+
+    def test_json_missing_required_keys_still_fails(self):
+        with self.assertRaises(ceo.BrainError):
+            self.run_brain('```json\n{"note": "随便"}\n```', ceo.REVIEW_SCHEMA)
+        with self.assertRaises(ceo.BrainError):
+            self.run_brain('只是一段话，没有 JSON', ceo.REVIEW_SCHEMA)
